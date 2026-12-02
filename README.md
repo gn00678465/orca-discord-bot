@@ -153,6 +153,14 @@ plugin 申請的 capability：`storage:own`、`secrets:own`、`settings:own`、`
 
 webhook 回 408、429 或 5xx 時，plugin 間隔 0、600、1800 ms 重試，共 3 次。
 
+bot 呼叫 `discord_bridge_complete` 或 `discord_bridge_fail` 時，結果沒發到 Discord（Discord 回錯誤或沒連線），工具會回錯誤，請求維持未完成。bot 再呼叫一次就會重送。
+
+## 已知限制
+
+- plugin 存下 Gateway 序號後、記錄訊息前程序中止時，那則訊息會被略過，不會送到 webhook。
+- plugin 記下訊息 ID（去重）後、送 webhook 前程序中止時，重啟後那個請求不會補送。請求紀錄已經存下時，plugin 會在逾時後告知使用者；請求紀錄還沒存下時，那則訊息會被略過。
+- 結果重送時，長回覆分成多則訊息，第一次已經發出的段落會再出現一次。
+
 ## 開發與驗證
 
 ```sh

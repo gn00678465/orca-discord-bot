@@ -1,4 +1,5 @@
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { BridgeEngine } from './bridge-engine'
 import type { BotDispatchOptions, BotDispatchPayload } from './bot/webhook-dispatcher'
 import { DiscordGateway, type GatewayOptions } from './discord/gateway'
 import {
@@ -20,7 +21,9 @@ import { getActiveBridgeController, SECRET_BOT_TOKEN, setWorkerTestOverrides } f
 
 const SESSION = { sessionId: 'sess_1', resumeUrl: 'wss://resume.example', seq: 7, botUserId: BOT_ID, applicationId: APP_ID }
 
-function setup(options: { now?: () => number; dispatchStatus?: () => boolean } = {}) {
+function setup(
+  options: { now?: () => number; dispatchStatus?: () => boolean; beforeDispatchReturns?: (payload: BotDispatchPayload) => Promise<void> } = {}
+) {
   const rest = new MockDiscordRest()
   const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
   const gatewayOptions: GatewayOptions[] = []
@@ -42,6 +45,7 @@ function setup(options: { now?: () => number; dispatchStatus?: () => boolean } =
     createDispatcher: () => ({
       async dispatch(payload: BotDispatchPayload, opts?: BotDispatchOptions) {
         dispatched.push({ payload, webhookUrl: opts?.webhookUrl })
+        await options.beforeDispatchReturns?.(payload)
         return options.dispatchStatus?.() === false
           ? { accepted: false, error: 'Orca Webhook 回傳 HTTP 503（已嘗試 3 次）' }
           : { accepted: true, statusCode: 200 }
@@ -234,4 +238,99 @@ test('notify reaches the owner DM by conversation_key and refuses a de-listed ch
   const denied = await getActiveBridgeController()!.engine.handleBotNotify({ conversationKey: guild, text: 'x' })
   assert.equal(denied.code, 'forbidden')
   assert.equal((await getActiveBridgeController()!.engine.handleBotNotify({ conversationKey: dm, text: 'y' })).ok, true)
+})
+
+function wrongCode(code: string): string {
+  return code === '000000' ? '111111' : '000000'
+}
+
+test('concurrent /pair attempts all count and the fifth voids the code', async () => {
+  setup()
+  const h = host({ [STORAGE_KEYS.owner]: {} })
+  await mountWorker(main, { host: h })
+  const engine = getActiveBridgeController()!.engine
+  const { code } = await engine.createPairingCode()
+  const pair = (c: string) => engine.handleIncomingMessage(makeMessage({ content: `/pair ${c}` }))
+  const owner = () => h.data().storage[STORAGE_KEYS.owner] as { ownerUserId?: string; pendingCode?: { attempts: number } }
+
+  await Promise.all([pair(wrongCode(code)), pair(wrongCode(code)), pair(wrongCode(code))])
+  assert.equal(owner().pendingCode?.attempts, 3)
+
+  const results = await Promise.all([pair(wrongCode(code)), pair(wrongCode(code)), pair(code)])
+  assert.notEqual(results[2].reason, 'pair_success')
+  assert.equal(owner().ownerUserId, undefined)
+  assert.equal(owner().pendingCode, undefined)
+  assert.notEqual((await pair(code)).reason, 'pair_success')
+})
+
+test('a result Discord rejected stays open and the retry posts it', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host() })
+  const controller = getActiveBridgeController()!
+  const engine = controller.engine
+  const msg = makeMessage({ content: 'job' })
+  await engine.handleIncomingMessage(msg)
+  const requestId = t.dispatched[0].payload.request_id
+
+  const send = t.rest.sendMessage.bind(t.rest)
+  t.rest.sendMessage = async () => {
+    throw new Error('Discord 500')
+  }
+  const failed = await engine.handleBotComplete({ requestId, answer: 'the answer' })
+  assert.equal(failed.code, 'delivery_failed')
+  t.rest.sendMessage = send
+
+  const rest = (controller as unknown as { rest: unknown }).rest
+  ;(controller as unknown as { rest: unknown }).rest = null
+  assert.equal((await engine.handleBotComplete({ requestId, answer: 'the answer' })).code, 'delivery_failed')
+  ;(controller as unknown as { rest: unknown }).rest = rest
+
+  assert.equal((await engine.handleBotComplete({ requestId, answer: 'the answer' })).ok, true)
+  assert.equal(t.rest.sent.filter((m) => m.content === 'the answer').length, 1)
+  assert.equal(controller.store.getRequest(requestId)?.status, 'posted')
+  assert.equal((await engine.handleBotComplete({ requestId, answer: 'again' })).code, 'already_settled')
+})
+
+test('concurrent complete/complete and complete/timeout post one result', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host() })
+  const engine = getActiveBridgeController()!.engine
+  await engine.handleIncomingMessage(makeMessage({ content: 'a' }))
+  await engine.handleIncomingMessage(makeMessage({ content: 'b' }))
+  const [a, b] = t.dispatched.map((d) => d.payload.request_id)
+
+  const both = await Promise.all([
+    engine.handleBotComplete({ requestId: a, answer: 'answer A1' }),
+    engine.handleBotComplete({ requestId: a, answer: 'answer A2' })
+  ])
+  assert.deepEqual(both.map((r) => r.ok), [true, false])
+  assert.equal(t.rest.sent.filter((m) => m.content.startsWith('answer A')).length, 1)
+
+  const [done, timedOut] = await Promise.all([engine.handleBotComplete({ requestId: b, answer: 'answer B' }), engine.handleTimeout(b)])
+  assert.equal(done.ok, true)
+  assert.equal(timedOut, false)
+  assert.equal(t.rest.sent.filter((m) => m.content === 'answer B').length, 1)
+  assert.equal([...t.rest.sent, ...t.rest.edits].some((m) => /逾時/.test(m.content)), false)
+})
+
+test('a callback that settles before the webhook answers is not overwritten', async () => {
+  let engine: BridgeEngine | undefined
+  const t = setup({
+    beforeDispatchReturns: async (payload) => {
+      assert.equal((await engine!.handleBotComplete({ requestId: payload.request_id, answer: 'fast answer' })).ok, true)
+    }
+  })
+  await mountWorker(main, { host: host() })
+  const controller = getActiveBridgeController()!
+  engine = controller.engine
+  const editsBefore = t.rest.edits.length
+  const res = await controller.engine.handleIncomingMessage(makeMessage({ content: 'quick' }))
+  assert.equal(res.reason, 'dispatched')
+  const requestId = t.dispatched[0].payload.request_id
+
+  const edits = t.rest.edits.slice(editsBefore)
+  assert.ok(edits.length > 0)
+  assert.equal(edits.some((e) => e.content.includes('處理中')), false)
+  assert.equal(controller.store.getRequest(requestId)?.status, 'posted')
+  assert.equal((controller.engine as unknown as { timers: Map<string, unknown> }).timers.size, 0)
 })

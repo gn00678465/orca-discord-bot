@@ -46,8 +46,13 @@ function errorText(err: unknown): string {
 export class BridgeEngine {
   private readonly o: Required<Omit<BridgeEngineOptions, 'onNotify'>> & Pick<BridgeEngineOptions, 'onNotify'>
   private readonly timers = new Map<string, ReturnType<typeof setTimeout>>()
-  /** request_ids whose late complete/fail is being posted, so concurrent retries cannot double-post. */
-  private readonly lateDeliveries = new Set<string>()
+  /**
+   * request_ids whose terminal message is being posted. Checked and claimed in the same tick as the
+   * stored-state check, so concurrent complete/fail/timeout calls post at most one result.
+   */
+  private readonly settling = new Set<string>()
+  /** Owner-state read-modify-writes run one at a time, so concurrent `/pair` attempts all count. */
+  private ownerGate: Promise<unknown> = Promise.resolve()
   /** channel id -> thread parent id (null when the channel is not a thread). */
   private readonly parentCache = new Map<string, string | null>()
 
@@ -92,17 +97,23 @@ export class BridgeEngine {
     return stats
   }
 
+  private withOwnerGate<T>(fn: () => Promise<T>): Promise<T> {
+    const next = this.ownerGate.then(fn, fn)
+    this.ownerGate = next.catch(() => undefined)
+    return next
+  }
+
   async createPairingCode(): Promise<{ code: string; expiresAt: number }> {
     await this.o.store.load()
     const pendingCode = generatePairingCode(this.now)
-    await this.o.store.saveOwnerState({ ...this.o.store.getOwnerState(), pendingCode })
+    await this.withOwnerGate(() => this.o.store.saveOwnerState({ ...this.o.store.getOwnerState(), pendingCode }))
     this.o.onChanged()
     return { code: pendingCode.code, expiresAt: pendingCode.expiresAt }
   }
 
   async revokeOwnerPairing(): Promise<void> {
     await this.o.store.load()
-    await this.o.store.saveOwnerState({})
+    await this.withOwnerGate(() => this.o.store.saveOwnerState({}))
     this.o.onChanged()
   }
 
@@ -171,24 +182,30 @@ export class BridgeEngine {
       parentChannelId = await this.resolveParent(msg.channel_id)
     }
 
-    const decision = evaluateIncomingMessage(msg, {
-      ownerState: this.o.store.getOwnerState(),
-      allowedChannelIds,
-      defaultRoute,
-      routes,
-      botUserId: identity.botUserId,
-      parentChannelId,
-      now: this.now
+    // Only storage writes run inside the gate; Discord and webhook calls happen after it.
+    const gated = await this.withOwnerGate(async () => {
+      const decision = evaluateIncomingMessage(msg, {
+        ownerState: this.o.store.getOwnerState(),
+        allowedChannelIds,
+        defaultRoute,
+        routes,
+        botUserId: identity.botUserId,
+        parentChannelId,
+        now: this.now
+      })
+      if (decision.action === 'ignore') return decision
+      if (!(await this.o.store.claimMessageId(msg.id, this.now))) return null
+      if (decision.action !== 'dispatch' && decision.nextOwnerState) await this.o.store.saveOwnerState(decision.nextOwnerState)
+      return decision
     })
-    if (decision.action === 'ignore') return { handled: false, reason: decision.reason }
-
-    if (!(await this.o.store.claimMessageId(msg.id, this.now))) {
+    if (!gated) {
       this.o.log(`deduped duplicate Discord message ${msg.id}`)
       return { handled: false, reason: 'duplicate_message' }
     }
+    const decision = gated
+    if (decision.action === 'ignore') return { handled: false, reason: decision.reason }
 
     if (decision.action === 'pair_success' || decision.action === 'reply_only') {
-      if (decision.nextOwnerState) await this.o.store.saveOwnerState(decision.nextOwnerState)
       await this.reply(msg, decision.replyText)
       if (decision.action === 'pair_success') this.o.onNotify?.('Discord Bot owner 已配對', `owner user id: ${msg.author.id}`)
       this.o.onChanged()
@@ -261,19 +278,19 @@ export class BridgeEngine {
       { webhookUrl: decision.webhookUrl }
     )
     if (!dispatchRes.accepted) {
-      await this.transitionTerminal(requestId, 'failed', { errorMessage: dispatchRes.error ?? 'Dispatch to Orca Bot failed' })
+      await this.transitionTerminal(requestId, 'failed', { errorMessage: dispatchRes.error ?? 'Dispatch to Orca Bot failed' }, false)
       return { handled: true, reason: 'dispatch_failed', requestId }
     }
 
-    const updated = await this.o.store.updateRequest(requestId, (cur) => ({
-      ...cur,
-      status: 'dispatched',
-      dispatchedAt: this.now,
-      updatedAt: this.now
-    }))
-    if (updated) {
-      await this.editProgress(updated, 'processing')
+    // The bot may have settled (or be settling) the request before the webhook answered.
+    let open = false
+    const updated = await this.o.store.updateRequest(requestId, (cur) => {
+      open = !cur.outcome && cur.status !== 'posted' && !this.settling.has(requestId)
+      return open ? { ...cur, status: 'dispatched', dispatchedAt: this.now, updatedAt: this.now } : cur
+    })
+    if (updated && open && !this.settling.has(requestId)) {
       this.scheduleTimeout(requestId, updated.deadlineAt - this.now)
+      await this.editProgress(updated, 'processing')
     }
     this.o.onChanged()
     return { handled: true, reason: 'dispatched', requestId }
@@ -343,19 +360,27 @@ export class BridgeEngine {
     if (!existing || existing.kind === 'notify') {
       return { ok: false, code: 'not_found', message: `Unknown request_id: ${requestId}` }
     }
+    if (this.settling.has(requestId)) {
+      return { ok: false, code: 'unavailable', message: `Another result for ${requestId} is being posted right now; retry in a few seconds if yours did not appear.` }
+    }
     if (existing.outcome === 'timeout' && !existing.deliveredLate) return this.deliverLateResult(existing, outcome, detail)
     if (existing.status === 'posted' || existing.outcome) return this.settledMessage(existing)
-    const error = await this.transitionTerminal(requestId, outcome, detail)
-    return error ? { ok: false, code: 'delivery_failed', message: `Posting to Discord failed: ${error}` } : { ok: true }
+    const error = await this.transitionTerminal(requestId, outcome, detail, true)
+    return error ? { ok: false, code: 'delivery_failed', message: `Posting to Discord failed, nothing was recorded; call again to retry: ${error}` } : { ok: true }
   }
 
   async handleTimeout(requestId: string): Promise<boolean> {
     await this.o.store.load()
     const existing = this.o.store.getRequest(requestId)
-    if (!existing || existing.status === 'posted' || existing.outcome) return false
-    await this.transitionTerminal(requestId, 'timeout', {
-      errorMessage: `等了 ${this.o.getSettings().requestTimeoutSec} 秒，${existing.targetBot} 沒有回覆。請到 Orca 查看這次 run；bot 之後若送回結果，會以新訊息發在這裡。`
-    })
+    if (!existing || existing.status === 'posted' || existing.outcome || this.settling.has(requestId)) return false
+    await this.transitionTerminal(
+      requestId,
+      'timeout',
+      {
+        errorMessage: `等了 ${this.o.getSettings().requestTimeoutSec} 秒，${existing.targetBot} 沒有回覆。請到 Orca 查看這次 run；bot 之後若送回結果，會以新訊息發在這裡。`
+      },
+      false
+    )
     return true
   }
 
@@ -433,9 +458,6 @@ export class BridgeEngine {
     detail: { finalAnswer?: string; errorMessage?: string }
   ): Promise<CallbackOutcome> {
     const requestId = existing.requestId
-    if (this.lateDeliveries.has(requestId)) {
-      return { ok: false, code: 'already_settled', message: `A late result for ${requestId} is already being delivered.` }
-    }
     const rest = this.o.getRest()
     if (!rest) {
       return { ok: false, code: 'unavailable', message: `Request ${requestId} timed out and Discord is not connected; retry after reconnecting.` }
@@ -448,7 +470,7 @@ export class BridgeEngine {
       return { ok: false, code: 'forbidden', message: `Request ${requestId} timed out and its conversation can no longer receive messages: ${decision.message}` }
     }
 
-    this.lateDeliveries.add(requestId)
+    this.settling.add(requestId)
     try {
       const body =
         outcome === 'completed'
@@ -478,64 +500,88 @@ export class BridgeEngine {
         message: `Request ${requestId} had already timed out; the result was posted to the original Discord conversation as a new message.`
       }
     } finally {
-      this.lateDeliveries.delete(requestId)
+      this.settling.delete(requestId)
     }
   }
 
-  /** Persists the outcome, then updates Discord. Returns the Discord error, if posting failed. */
+  /**
+   * Posts the outcome to Discord, then persists it as posted. The caller checks the stored state in
+   * the same tick, so the claim below is atomic with that check. When `retryable` and nothing could
+   * be posted, the request stays open (timeout re-armed) so the bot's next call can deliver it.
+   * Returns the Discord error, if posting failed.
+   */
   private async transitionTerminal(
     requestId: string,
     outcome: 'completed' | 'failed' | 'timeout',
-    detail: { finalAnswer?: string; errorMessage?: string }
+    detail: { finalAnswer?: string; errorMessage?: string },
+    retryable: boolean
   ): Promise<string | undefined> {
+    const cur = this.o.store.getRequest(requestId)
+    if (!cur || cur.status === 'posted' || cur.outcome || this.settling.has(requestId)) return undefined
+    this.settling.add(requestId)
     this.clearTimer(requestId)
-    const completedAt = this.now
-    const staged = await this.o.store.updateRequest(requestId, (cur) => ({
-      ...cur,
-      status: outcome,
-      outcome,
-      finalAnswer: detail.finalAnswer ?? cur.finalAnswer,
-      errorMessage: detail.errorMessage ?? cur.errorMessage,
-      completedAt,
-      updatedAt: completedAt
-    }))
-    if (!staged) return undefined
-
-    let deliveryError: string | undefined
-    const rest = this.o.getRest()
-    if (rest) {
-      const edited = await this.editProgress(staged, outcome)
-      try {
-        if (outcome === 'completed') {
-          await this.postChunks(rest, staged.channelId, staged.finalAnswer ?? '', staged.messageId)
-        } else if (!edited) {
-          await rest.sendMessage(
-            staged.channelId,
-            renderProgress({ stage: outcome, botName: staged.targetBot, requestId, errorMessage: staged.errorMessage }),
-            staged.messageId
-          )
-        }
-      } catch (err) {
-        deliveryError = errorText(err)
-        this.o.log(`posting ${outcome} for ${requestId} failed: ${deliveryError}`)
+    try {
+      const staged: BridgeRequestRecord = {
+        ...cur,
+        status: outcome,
+        outcome,
+        finalAnswer: detail.finalAnswer ?? cur.finalAnswer,
+        errorMessage: detail.errorMessage ?? cur.errorMessage,
+        completedAt: this.now
       }
-      if (staged.reacted) {
+
+      const rest = this.o.getRest()
+      let deliveryError = rest ? undefined : 'Discord is not connected'
+      if (rest) {
+        const edited = await this.editProgress(staged, outcome)
+        try {
+          if (outcome === 'completed') {
+            await this.postChunks(rest, staged.channelId, staged.finalAnswer ?? '', staged.messageId)
+          } else if (!edited) {
+            await rest.sendMessage(
+              staged.channelId,
+              renderProgress({ stage: outcome, botName: staged.targetBot, requestId, errorMessage: staged.errorMessage }),
+              staged.messageId
+            )
+          }
+        } catch (err) {
+          deliveryError = errorText(err)
+        }
+      }
+      if (deliveryError) this.o.log(`posting ${outcome} for ${requestId} failed: ${deliveryError}`)
+      if (deliveryError && retryable) {
+        this.scheduleTimeout(requestId, cur.deadlineAt - this.now)
+        return deliveryError
+      }
+
+      if (rest && staged.reacted) {
         await rest.removeOwnReaction(staged.channelId, staged.messageId, WORKING_EMOJI).catch(() => undefined)
       }
-      if (outcome === 'completed' && !deliveryError) {
+      if (rest && outcome === 'completed' && !deliveryError) {
         await rest.addReaction(staged.channelId, staged.messageId, DONE_EMOJI).catch(() => undefined)
       }
-    }
 
-    const postedAt = this.now
-    await this.o.store.updateRequest(requestId, (cur) => ({ ...cur, status: 'posted', postedAt, updatedAt: postedAt }))
-    if (outcome !== 'completed') {
-      this.o.onNotify?.(
-        `Discord Bot 請求${outcome === 'timeout' ? '逾時' : '失敗'}`,
-        `${requestId}: ${staged.errorMessage ?? ''}`.slice(0, 140)
-      )
+      const postedAt = this.now
+      await this.o.store.updateRequest(requestId, (latest) => ({
+        ...latest,
+        status: 'posted',
+        outcome,
+        finalAnswer: staged.finalAnswer,
+        errorMessage: staged.errorMessage,
+        completedAt: staged.completedAt,
+        postedAt,
+        updatedAt: postedAt
+      }))
+      if (outcome !== 'completed') {
+        this.o.onNotify?.(
+          `Discord Bot 請求${outcome === 'timeout' ? '逾時' : '失敗'}`,
+          `${requestId}: ${staged.errorMessage ?? ''}`.slice(0, 140)
+        )
+      }
+      this.o.onChanged()
+      return deliveryError
+    } finally {
+      this.settling.delete(requestId)
     }
-    this.o.onChanged()
-    return deliveryError
   }
 }
