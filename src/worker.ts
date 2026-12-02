@@ -4,6 +4,7 @@
 
 import type { Disposable, JsonValue } from 'orca/host'
 import type { OrcaWorkerApi } from 'orca/worker'
+import { defaultBridgeScriptPath, installBridgeScript } from './bot/bridge-script'
 import { LocalCallbackServer } from './bot/callback-server'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './bot/webhook-dispatcher'
 import { BridgeEngine } from './bridge-engine'
@@ -34,6 +35,8 @@ export interface WorkerTestOverrides {
   createRest?: (token: string) => DiscordOutbound
   createDispatcher?: () => BotDispatcher
   runtimeFilePath?: string | null
+  /** `null` skips copying the MCP script. */
+  bridgeScriptPath?: string | null
   startCallbackServer?: boolean
   now?: () => number
   timers?: GatewayTimers
@@ -83,6 +86,7 @@ export class BridgeWorkerController {
   private sessionPersistedAt = 0
   private sessionPersistTimer: unknown = null
   private connection: { state: ConnectionState; since: number; error?: string } = { state: 'unconfigured', since: 0 }
+  private bridgeScript: { path: string; error?: string } | undefined
   private stopped = false
 
   constructor(orca: OrcaWorkerApi, overrides: WorkerTestOverrides | null) {
@@ -134,7 +138,8 @@ export class BridgeWorkerController {
         requestTimeoutSec: this.settings.requestTimeoutSec,
         ownerPaired: Boolean(owner.ownerUserId),
         pendingCodeExpiresAt: owner.pendingCode?.expiresAt,
-        stats: this.engine.getStats()
+        stats: this.engine.getStats(),
+        bridgeScript: this.bridgeScript
       } satisfies BridgeSnapshot)
     ) as BridgeSnapshot
   }
@@ -142,7 +147,10 @@ export class BridgeWorkerController {
   private publish(): void {
     const snap = this.getSnapshot()
     this.orca.panels.post('bridge.snapshot', snap)
-    const { state, error } = snap.connection
+    const { state } = snap.connection
+    const error = [snap.connection.error, snap.bridgeScript?.error && `MCP 腳本複製失敗：${snap.bridgeScript.error}`]
+      .filter(Boolean)
+      .join('；')
     const inFlight = snap.stats.inFlight
     const view: Record<ConnectionState, { text: string; tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger' }> = {
       unconfigured: { text: 'Discord: Setup', tone: 'neutral' },
@@ -173,6 +181,7 @@ export class BridgeWorkerController {
   async start(): Promise<void> {
     this.stopped = false
     await this.reloadConfig()
+    await this.installBridgeScript()
     const stored = await this.orca.storage.get(STORAGE_KEYS.gateway)
     this.session = stored && typeof stored === 'object' && !Array.isArray(stored) ? (stored as unknown as GatewaySession) : null
     await this.engine.initialize()
@@ -206,6 +215,15 @@ export class BridgeWorkerController {
       await this.callbackServer.stop().catch(() => undefined)
       this.callbackServer = null
     }
+  }
+
+  /** Every start, so a plugin update refreshes the copy; failure keeps the old copy and never blocks startup. */
+  private async installBridgeScript(): Promise<void> {
+    const path = this.overrides?.bridgeScriptPath === undefined ? defaultBridgeScriptPath() : this.overrides.bridgeScriptPath
+    if (path === null) return
+    const error = await installBridgeScript(path)
+    if (error) this.orca.log(`could not copy mcp-bridge.mjs to ${path}: ${error}`)
+    this.bridgeScript = error ? { path, error } : { path }
   }
 
   private hasWebhook(): boolean {

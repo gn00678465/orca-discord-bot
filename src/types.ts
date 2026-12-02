@@ -134,4 +134,6 @@ export interface BridgeSnapshot {
   ownerPaired: boolean
   pendingCodeExpiresAt?: number
   stats: { totalRequests: number; inFlight: number; notifications: number }
+  /** Stable copy of scripts/mcp-bridge.mjs for `orca bot tools add`; `error` when the last copy failed. */
+  bridgeScript?: { path: string; error?: string }
 }

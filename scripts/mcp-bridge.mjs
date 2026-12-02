@@ -3,8 +3,9 @@
 /**
  * Zero-dependency stdio MCP server for Orca Bot (`orca bot tools add`).
  *
- * Register once per Bot (README step 3):
- *   orca bot tools add "node '/abs/path/to/orca-discord-bot/scripts/mcp-bridge.mjs'" \
+ * The plugin worker copies this file to `~/.orca-discord-bot-bridge/mcp-bridge.mjs` on every
+ * start; register that stable copy once per Bot (README step 3):
+ *   orca bot tools add "node '$HOME/.orca-discord-bot-bridge/mcp-bridge.mjs'" \
  *     --name discord-bridge --bot MyBot
  *
  * On each tool call, reads the live loopback endpoint & bearer token from
