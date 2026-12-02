@@ -25,7 +25,7 @@ const { defaultRoute, routes } = resolveBotRoutes({
 const PAIRED: OwnerPairingState = { ownerUserId: OWNER_ID, ownerDmChannelId: DM_CHANNEL, pairedAt: NOW - 1 }
 
 function ctx(overrides: Partial<GuardContext> = {}): GuardContext {
-  return { ownerState: PAIRED, allowedChannelIds: [ALLOWED_CHANNEL], defaultRoute, routes, botUserId: BOT_ID, now: NOW, ...overrides }
+  return { ownerState: PAIRED, allowedChannelIds: [ALLOWED_CHANNEL], defaultRoute, routes, botUserId: BOT_ID, requireMention: true, now: NOW, ...overrides }
 }
 
 test('guard: bot, webhook and own messages are ignored (no echo)', () => {
@@ -114,6 +114,30 @@ test('guard: thread messages pass through their allowlisted parent channel', () 
   assert.equal(d.action === 'dispatch' && d.allowedVia, ALLOWED_CHANNEL)
   const otherParent = evaluateIncomingMessage(inThread, ctx({ parentChannelId: OTHER_CHANNEL }))
   assert.equal(otherParent.action, 'ignore')
+})
+
+test('guard: requireMention=false lets the owner skip @ only inside the allowlist; others stay silent', () => {
+  const free = ctx({ requireMention: false })
+  const plain = (overrides = {}) => guildMessage('x', { content: 'run it', mentions: [], ...overrides })
+
+  const owner = evaluateIncomingMessage(plain(), free)
+  assert.equal(owner.action === 'dispatch' && owner.promptText, 'run it')
+  assert.equal(owner.action === 'dispatch' && owner.allowedVia, ALLOWED_CHANNEL)
+  const inThread = evaluateIncomingMessage(plain({ channel_id: THREAD_IN_ALLOWED }), ctx({ requireMention: false, parentChannelId: ALLOWED_CHANNEL }))
+  assert.equal(inThread.action === 'dispatch' && inThread.allowedVia, ALLOWED_CHANNEL)
+
+  const stranger = evaluateIncomingMessage(plain({ author: { id: STRANGER_ID } }), free)
+  assert.equal(stranger.action === 'ignore' && stranger.reason, 'not_mentioned')
+  const unpaired = evaluateIncomingMessage(plain(), ctx({ requireMention: false, ownerState: {} }))
+  assert.equal(unpaired.action, 'ignore')
+  const outside = evaluateIncomingMessage(plain({ channel_id: OTHER_CHANNEL }), free)
+  assert.equal(outside.action === 'ignore' && outside.reason, 'channel_not_allowed')
+  // Mentioned strangers still get the refusal; an unknown bot identity still fails closed.
+  const mentionedStranger = evaluateIncomingMessage(guildMessage('x', { author: { id: STRANGER_ID } }), free)
+  assert.equal(mentionedStranger.action === 'reply_only' && mentionedStranger.reason, 'unauthorized_sender')
+  assert.equal(evaluateIncomingMessage(plain(), ctx({ requireMention: false, botUserId: undefined })).action, 'ignore')
+
+  assert.equal(evaluateIncomingMessage(plain(), ctx()).action, 'ignore', 'requireMention=true keeps needing @')
 })
 
 test('guard: /new <harness> routes, unknown harness is refused, other commands use the default', () => {

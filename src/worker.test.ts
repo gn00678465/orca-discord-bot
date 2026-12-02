@@ -465,3 +465,147 @@ test('a replayed message whose request was never saved is dispatched; concurrent
   assert.deepEqual(both.map((r) => r.reason).sort(), ['dispatched', 'duplicate_message'])
   assert.equal(t.dispatched.filter((d) => d.payload.message_id === twin.id).length, 1)
 })
+
+const CONTENT_INTENT = 1 << 15
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
+const unmentioned = (content: string, overrides = {}) => guildMessage(content, { content, mentions: [], ...overrides })
+
+function mentionFreeHost(storage: Record<string, unknown> = {}) {
+  const h = host(storage)
+  return mockHost({ settings: { ...h.data().settings, requireMention: false } as never, secrets: h.data().secrets as never, storage: h.data().storage as never })
+}
+
+test('requireMention=true: no MESSAGE_CONTENT intent and unmentioned channel messages are not sent', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host({ [STORAGE_KEYS.gateway]: null }) })
+  t.sockets[0].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  const identify = t.sockets[0].sent[0] as { op: number; d: { intents: number } }
+  assert.equal(identify.op, 2)
+  assert.equal(identify.d.intents & CONTENT_INTENT, 0)
+  const res = await getActiveBridgeController()!.engine.handleIncomingMessage(unmentioned('no mention'))
+  assert.equal(res.reason, 'not_mentioned')
+  assert.equal(t.dispatched.length, 0)
+})
+
+test('requireMention=false: drops the old session, identifies with MESSAGE_CONTENT, owner needs no @ in the allowlist', async () => {
+  const t = setup()
+  t.rest.channels.set(THREAD_IN_ALLOWED, { id: THREAD_IN_ALLOWED, type: 11, parent_id: ALLOWED_CHANNEL })
+  const h = mentionFreeHost()
+  await mountWorker(main, { host: h })
+  assert.equal(t.gatewayOptions[0].session, null, 'a session identified without MESSAGE_CONTENT cannot be resumed')
+  t.sockets[0].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  const identify = t.sockets[0].sent[0] as { op: number; d: { intents: number } }
+  assert.equal(identify.op, 2)
+  assert.equal(identify.d.intents & CONTENT_INTENT, CONTENT_INTENT)
+  await settle()
+  assert.equal(h.data().storage[STORAGE_KEYS.gateway], undefined)
+
+  // READY is not part of this flow; the identity comes from the controller's session.
+  ;(getActiveBridgeController() as unknown as { session: unknown }).session = SESSION
+  const engine = getActiveBridgeController()!.engine
+  assert.equal((await engine.handleIncomingMessage(unmentioned('plain'))).reason, 'dispatched')
+  assert.equal((await engine.handleIncomingMessage(unmentioned('in thread', { channel_id: THREAD_IN_ALLOWED }))).reason, 'dispatched')
+  assert.equal(t.dispatched[1].payload.thread_id, THREAD_IN_ALLOWED)
+  const sentBefore = t.rest.sent.length
+  const stranger = await engine.handleIncomingMessage(unmentioned('chatter', { author: { id: '100000000000000099' } }))
+  assert.equal(stranger.reason, 'not_mentioned')
+  assert.equal(t.rest.sent.length, sentBefore, 'others are ignored silently')
+  const outside = await engine.handleIncomingMessage(unmentioned('elsewhere', { channel_id: '999999999999999999' }))
+  assert.equal(outside.reason, 'channel_not_allowed')
+  assert.equal(t.dispatched.length, 2)
+})
+
+test('switching requireMention reconnects with a fresh IDENTIFY; other settings do not reconnect', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host() })
+  const orca = (getActiveBridgeController() as unknown as { orca: { settings: { set(k: string, v: unknown): Promise<void> } } }).orca
+  t.sockets[0].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  assert.equal(t.sockets[0].sent[0].op, 6)
+
+  await orca.settings.set('requestTimeoutSec', 300)
+  await settle()
+  assert.equal(t.sockets.length, 1)
+
+  await orca.settings.set('requireMention', false)
+  await settle()
+  assert.equal(t.sockets.length, 2)
+  assert.equal(t.sockets[0].closedWith, 4000)
+  assert.equal(t.gatewayOptions[1].session, null)
+  t.sockets[1].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  const identify = t.sockets[1].sent[0] as { op: number; d: { intents: number } }
+  assert.equal(identify.op, 2, 'IDENTIFY, not RESUME')
+  assert.equal(identify.d.intents & CONTENT_INTENT, CONTENT_INTENT)
+  t.sockets[1].receive({ op: 0, t: 'READY', s: 1, d: { session_id: 'sess_2', resume_gateway_url: 'wss://r2', user: { id: BOT_ID }, application: { id: APP_ID } } })
+
+  await orca.settings.set('requireMention', true)
+  await settle()
+  assert.equal(t.sockets.length, 3)
+  t.sockets[2].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  assert.equal(t.sockets[2].sent[0].op, 2)
+  assert.equal((t.sockets[2].sent[0] as { d: { intents: number } }).d.intents & CONTENT_INTENT, 0)
+})
+
+test('an edit that adds the @mention dispatches once; edits of a dispatched message never resend', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host() })
+  const engine = getActiveBridgeController()!.engine
+  const original = unmentioned('forgot the mention')
+  assert.equal((await engine.handleIncomingMessage(original)).reason, 'not_mentioned')
+  const edited = { ...original, content: `<@${BOT_ID}> forgot the mention`, mentions: [{ id: BOT_ID }] }
+  assert.equal((await engine.handleIncomingMessage(edited, true)).reason, 'dispatched')
+  assert.equal(t.dispatched[0].payload.text, 'forgot the mention')
+  assert.equal(t.dispatched[0].payload.message_id, original.id)
+  assert.equal((await engine.handleIncomingMessage({ ...edited, content: `${edited.content} again` }, true)).reason, 'duplicate_message')
+  assert.equal(t.dispatched.length, 1)
+
+  // CREATE and UPDATE of the same message racing: one webhook call.
+  const raced = guildMessage('raced')
+  const both = await Promise.all([engine.handleIncomingMessage(raced), engine.handleIncomingMessage({ ...raced, content: `${raced.content}!` }, true)])
+  assert.deepEqual(both.map((r) => r.reason).sort(), ['dispatched', 'duplicate_message'])
+  assert.equal(t.dispatched.filter((d) => d.payload.message_id === raced.id).length, 1)
+})
+
+test('requireMention=false: editing an already dispatched message does not resend', async () => {
+  const t = setup()
+  await mountWorker(main, { host: mentionFreeHost() })
+  ;(getActiveBridgeController() as unknown as { session: unknown }).session = SESSION
+  const engine = getActiveBridgeController()!.engine
+  const msg = unmentioned('typo')
+  assert.equal((await engine.handleIncomingMessage(msg)).reason, 'dispatched')
+  assert.equal((await engine.handleIncomingMessage({ ...msg, content: 'typo fixed' }, true)).reason, 'duplicate_message')
+  assert.equal(t.dispatched.length, 1)
+})
+
+test('edits of refused, /pair and reply-only messages are not answered again', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host() })
+  const engine = getActiveBridgeController()!.engine
+  const refused = guildMessage('let me in', { author: { id: '100000000000000099' } })
+  const pair = makeMessage({ content: '/pair 123456' })
+  const unknown = makeMessage({ content: '/new grok hi' })
+  for (const msg of [refused, pair, unknown]) {
+    assert.equal((await engine.handleIncomingMessage(msg)).handled, true)
+    const sent = t.rest.sent.length
+    const res = await engine.handleIncomingMessage({ ...msg, content: `${msg.content} (edited)` }, true)
+    assert.equal(res.handled, false)
+    assert.equal(t.rest.sent.length, sent, msg.content)
+  }
+  assert.equal(t.dispatched.length, 0)
+})
+
+test('Gateway MESSAGE_UPDATE reaches the engine as an edit; partial updates do nothing', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host() })
+  t.sockets[0].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  t.sockets[0].receive({ op: 0, t: 'RESUMED', s: 8 })
+  const msg = makeMessage({ content: 'via gateway' })
+  t.sockets[0].receive({ op: 0, t: 'MESSAGE_UPDATE', s: 9, d: { id: msg.id, channel_id: DM_CHANNEL, embeds: [] } })
+  await settle()
+  assert.equal(t.dispatched.length, 0)
+  t.sockets[0].receive({ op: 0, t: 'MESSAGE_UPDATE', s: 10, d: msg })
+  await settle()
+  assert.equal(t.dispatched.length, 1)
+  t.sockets[0].receive({ op: 0, t: 'MESSAGE_CREATE', s: 11, d: msg })
+  await settle()
+  assert.equal(t.dispatched.length, 1)
+})

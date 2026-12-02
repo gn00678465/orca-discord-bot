@@ -84,6 +84,13 @@
         "placeholder": "123456789012345678"
       },
       {
+        "key": "requireMention",
+        "title": "Require @mention in Channels",
+        "description": "Off: the Owner's messages in allowlisted channels wake the bot without @mention. Enable Message Content Intent in the Developer Portal first, or Discord refuses the connection (4014). Changing this reconnects the Gateway.",
+        "type": "boolean",
+        "default": true
+      },
+      {
         "key": "callbackPort",
         "title": "Local Callback Port",
         "description": "Loopback port on 127.0.0.1 for the Bot's MCP callbacks (0 picks a free port).",

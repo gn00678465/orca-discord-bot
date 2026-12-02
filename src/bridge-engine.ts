@@ -174,10 +174,15 @@ export class BridgeEngine {
   }
 
   /**
-   * Entry point for every Gateway MESSAGE_CREATE. Ignored messages are dropped before any storage
-   * write; everything else is deduplicated by message id, then answered or dispatched.
+   * Entry point for every Gateway MESSAGE_CREATE and full MESSAGE_UPDATE. Ignored messages are
+   * dropped before any storage write; everything else is deduplicated by message id, then answered
+   * or dispatched. An edit is only acted on when it dispatches a message that never had a request,
+   * so editing in a missing @mention works and nothing is answered twice.
    */
-  async handleIncomingMessage(msg: DiscordMessagePayload): Promise<{ handled: boolean; reason?: string; requestId?: string }> {
+  async handleIncomingMessage(
+    msg: DiscordMessagePayload,
+    edited = false
+  ): Promise<{ handled: boolean; reason?: string; requestId?: string }> {
     await this.o.store.load()
     const settings = this.o.getSettings()
     const identity = this.o.getIdentity()
@@ -186,7 +191,8 @@ export class BridgeEngine {
 
     let parentChannelId: string | undefined
     const mentioned = Boolean(identity.botUserId && (msg.mentions ?? []).some((m) => m.id === identity.botUserId))
-    if (msg.guild_id && mentioned && !allowedChannelIds.includes(msg.channel_id)) {
+    const ownerUnmentioned = !settings.requireMention && msg.author.id === this.o.store.getOwnerState().ownerUserId
+    if (msg.guild_id && (mentioned || ownerUnmentioned) && !allowedChannelIds.includes(msg.channel_id)) {
       parentChannelId = await this.resolveParent(msg.channel_id)
     }
 
@@ -201,10 +207,12 @@ export class BridgeEngine {
         defaultRoute,
         routes,
         botUserId: identity.botUserId,
+        requireMention: settings.requireMention,
         parentChannelId,
         now: this.now
       })
       if (decision.action === 'ignore') return decision
+      if (edited && decision.action !== 'dispatch') return { action: 'ignore' as const, reason: 'edit_without_dispatch' as const }
       if (decision.action !== 'dispatch') {
         if (!(await this.o.store.claimMessageId(msg.id, this.now))) return null
         if (decision.nextOwnerState) await this.o.store.saveOwnerState(decision.nextOwnerState)
