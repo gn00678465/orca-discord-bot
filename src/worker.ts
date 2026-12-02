@@ -7,7 +7,7 @@ import type { OrcaWorkerApi } from 'orca/worker'
 import { LocalCallbackServer } from './bot/callback-server'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './bot/webhook-dispatcher'
 import { BridgeEngine } from './bridge-engine'
-import { DiscordGateway, type GatewayOptions } from './discord/gateway'
+import { DiscordGateway, realTimers, type GatewayOptions, type GatewayTimers } from './discord/gateway'
 import { DiscordRest, type DiscordOutbound } from './discord/rest'
 import { parseAllowedChannelIds } from './guard'
 import './protocol'
@@ -26,7 +26,7 @@ import {
 
 export const SECRET_BOT_TOKEN = 'discord.botToken'
 const STATUS_BAR_ID = 'discord-bridge-status'
-/** Seq changes on every event; persist it at most this often (a stale seq only replays events). */
+/** Seq changes on every event; persist it at most this often, with a catch-up write so it lags at most this long. */
 const SESSION_PERSIST_INTERVAL_MS = 5_000
 
 export interface WorkerTestOverrides {
@@ -36,6 +36,7 @@ export interface WorkerTestOverrides {
   runtimeFilePath?: string | null
   startCallbackServer?: boolean
   now?: () => number
+  timers?: GatewayTimers
 }
 
 let testOverrides: WorkerTestOverrides | null = null
@@ -80,6 +81,7 @@ export class BridgeWorkerController {
   private callbackServer: LocalCallbackServer | null = null
   private session: GatewaySession | null = null
   private sessionPersistedAt = 0
+  private sessionPersistTimer: unknown = null
   private connection: { state: ConnectionState; since: number; error?: string } = { state: 'unconfigured', since: 0 }
   private stopped = false
 
@@ -232,7 +234,18 @@ export class BridgeWorkerController {
   }
 
   private async persistSession(force: boolean): Promise<void> {
-    if (!force && this.nowMs() - this.sessionPersistedAt < SESSION_PERSIST_INTERVAL_MS) return
+    const timers = this.overrides?.timers ?? realTimers
+    const waitMs = this.sessionPersistedAt + SESSION_PERSIST_INTERVAL_MS - this.nowMs()
+    if (!force && waitMs > 0) {
+      // A skipped seq would otherwise stay unwritten while the Gateway is quiet.
+      this.sessionPersistTimer ??= timers.setTimeout(() => {
+        this.sessionPersistTimer = null
+        void this.persistSession(true)
+      }, waitMs)
+      return
+    }
+    if (this.sessionPersistTimer !== null) timers.clearTimeout(this.sessionPersistTimer)
+    this.sessionPersistTimer = null
     this.sessionPersistedAt = this.nowMs()
     const value = this.session ? (JSON.parse(JSON.stringify(this.session)) as JsonValue) : null
     await (value ? this.orca.storage.set(STORAGE_KEYS.gateway, value) : this.orca.storage.delete(STORAGE_KEYS.gateway)).catch(

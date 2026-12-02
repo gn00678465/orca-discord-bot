@@ -56,7 +56,7 @@ export interface GatewayOptions {
   log?: (msg: string) => void
 }
 
-const realTimers: GatewayTimers = {
+export const realTimers: GatewayTimers = {
   setTimeout: (fn, ms) => {
     const t = setTimeout(fn, ms) as unknown as { unref?: () => void }
     t.unref?.()

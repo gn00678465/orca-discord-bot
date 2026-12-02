@@ -22,7 +22,12 @@ import { getActiveBridgeController, SECRET_BOT_TOKEN, setWorkerTestOverrides } f
 const SESSION = { sessionId: 'sess_1', resumeUrl: 'wss://resume.example', seq: 7, botUserId: BOT_ID, applicationId: APP_ID }
 
 function setup(
-  options: { now?: () => number; dispatchStatus?: () => boolean; beforeDispatchReturns?: (payload: BotDispatchPayload) => Promise<void> } = {}
+  options: {
+    now?: () => number
+    timers?: FakeTimers
+    dispatchStatus?: () => boolean
+    beforeDispatchReturns?: (payload: BotDispatchPayload) => Promise<void>
+  } = {}
 ) {
   const rest = new MockDiscordRest()
   const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
@@ -52,7 +57,8 @@ function setup(
       }
     }),
     startCallbackServer: false,
-    now: options.now
+    now: options.now,
+    timers: options.timers
   })
   return { rest, dispatched, gatewayOptions, sockets }
 }
@@ -100,6 +106,44 @@ test('worker restart resumes the stored Gateway session instead of identifying',
   await mountWorker(main, { host: h })
   t.sockets[1].receive({ op: 10, d: { heartbeat_interval: 1000 } })
   assert.deepEqual(t.sockets[1].sent[0], { op: 6, d: { token: 'test-token', session_id: 'sess_1', seq: 9 } })
+})
+
+test('a seq skipped by the persist throttle is written when the window ends; stop leaves no timer', async () => {
+  let now = 1_800_000_000_000
+  const timers = new FakeTimers()
+  const t = setup({ now: () => now, timers })
+  const h = host()
+  await mountWorker(main, { host: h })
+  const storedSeq = () => (h.data().storage[STORAGE_KEYS.gateway] as { seq: number }).seq
+  const flush = () => new Promise((resolve) => setTimeout(resolve, 0))
+  const pending = () => (timers as unknown as { pending: Map<number, unknown> }).pending.size
+
+  t.sockets[0].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  t.sockets[0].receive({ op: 0, t: 'RESUMED', s: 9 })
+  await flush()
+  assert.equal(storedSeq(), 9)
+
+  now += 1_000
+  timers.advance(1_000)
+  t.sockets[0].receive({ op: 0, t: 'TYPING_START', s: 10, d: {} })
+  t.sockets[0].receive({ op: 0, t: 'TYPING_START', s: 11, d: {} })
+  await flush()
+  assert.equal(storedSeq(), 9, 'throttled')
+  assert.equal(pending(), 1)
+
+  now += 4_000
+  timers.advance(4_000)
+  await flush()
+  assert.equal(storedSeq(), 11)
+  assert.equal(pending(), 0)
+
+  now += 1_000
+  timers.advance(1_000)
+  t.sockets[0].receive({ op: 0, t: 'TYPING_START', s: 12, d: {} })
+  assert.equal(pending(), 1)
+  await main.deactivate()
+  assert.equal(pending(), 0)
+  assert.equal(storedSeq(), 12)
 })
 
 test('duplicate Gateway delivery reaches the webhook once; reply chunks stay under 2000', async () => {
