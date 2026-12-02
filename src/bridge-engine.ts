@@ -15,13 +15,19 @@ import {
   stripBotMentions
 } from './guard'
 import { resolveBotRoutes } from './routes'
-import type { BridgeStore } from './store'
+import { EDIT_WINDOW_MS, type BridgeStore } from './store'
 import type { BridgeRequestRecord, BridgeSettings, ConversationBinding } from './types'
 
 const WORKING_EMOJI = '⏳'
 const DONE_EMOJI = '✅'
 /** Discord thread channel types: announcement, public and private threads. */
 const THREAD_TYPES = new Set([10, 11, 12])
+const DISCORD_EPOCH_MS = 1420070400000
+
+/** Creation time encoded in a Discord snowflake id; NaN for anything that is not one. */
+function snowflakeTime(id: string): number {
+  return /^\d+$/.test(id) ? Number(BigInt(id) >> 22n) + DISCORD_EPOCH_MS : NaN
+}
 
 export interface BridgeEngineOptions {
   store: BridgeStore
@@ -72,7 +78,7 @@ export class BridgeEngine {
   /** Restores persisted state and re-arms (or fires) the timeouts of in-flight requests. */
   async initialize(): Promise<void> {
     await this.o.store.load()
-    for (const req of this.o.store.listRequests()) {
+    for (const req of this.o.store.listRequests(Infinity)) {
       if (req.status === 'dispatched' || req.status === 'received') {
         if (req.deadlineAt <= this.now) await this.handleTimeout(req.requestId)
         else this.scheduleTimeout(req.requestId, req.deadlineAt - this.now)
@@ -83,7 +89,7 @@ export class BridgeEngine {
   /** Posts timeout notices that could not reach Discord earlier; called once REST is usable again. */
   async deliverPendingTimeouts(): Promise<void> {
     await this.o.store.load()
-    for (const req of this.o.store.listRequests()) {
+    for (const req of this.o.store.listRequests(Infinity)) {
       if (req.status === 'timeout') await this.transitionTerminal(req.requestId, 'timeout', {}, false)
     }
   }
@@ -174,10 +180,17 @@ export class BridgeEngine {
   }
 
   /**
-   * Entry point for every Gateway MESSAGE_CREATE. Ignored messages are dropped before any storage
-   * write; everything else is deduplicated by message id, then answered or dispatched.
+   * Entry point for every Gateway MESSAGE_CREATE and full MESSAGE_UPDATE. Ignored messages are
+   * dropped before any storage write; everything else is deduplicated by message id, then answered
+   * or dispatched. An edit is only acted on when it dispatches a message that never had a request,
+   * so editing in a missing @mention works and nothing is answered twice.
    */
-  async handleIncomingMessage(msg: DiscordMessagePayload): Promise<{ handled: boolean; reason?: string; requestId?: string }> {
+  async handleIncomingMessage(
+    msg: DiscordMessagePayload,
+    edited = false
+  ): Promise<{ handled: boolean; reason?: string; requestId?: string }> {
+    // Written as a negation so a NaN (non-snowflake id) also counts as too old.
+    if (edited && !(this.now - snowflakeTime(msg.id) <= EDIT_WINDOW_MS)) return { handled: false, reason: 'edit_too_old' }
     await this.o.store.load()
     const settings = this.o.getSettings()
     const identity = this.o.getIdentity()
@@ -186,7 +199,8 @@ export class BridgeEngine {
 
     let parentChannelId: string | undefined
     const mentioned = Boolean(identity.botUserId && (msg.mentions ?? []).some((m) => m.id === identity.botUserId))
-    if (msg.guild_id && mentioned && !allowedChannelIds.includes(msg.channel_id)) {
+    const ownerUnmentioned = !settings.requireMention && msg.author.id === this.o.store.getOwnerState().ownerUserId
+    if (msg.guild_id && (mentioned || ownerUnmentioned) && !allowedChannelIds.includes(msg.channel_id)) {
       parentChannelId = await this.resolveParent(msg.channel_id)
     }
 
@@ -201,10 +215,12 @@ export class BridgeEngine {
         defaultRoute,
         routes,
         botUserId: identity.botUserId,
+        requireMention: settings.requireMention,
         parentChannelId,
         now: this.now
       })
       if (decision.action === 'ignore') return decision
+      if (edited && decision.action !== 'dispatch') return { action: 'ignore' as const, reason: 'edit_without_dispatch' as const }
       if (decision.action !== 'dispatch') {
         if (!(await this.o.store.claimMessageId(msg.id, this.now))) return null
         if (decision.nextOwnerState) await this.o.store.saveOwnerState(decision.nextOwnerState)

@@ -8,7 +8,14 @@ import { defaultBridgeScriptPath, installBridgeScript } from './bot/bridge-scrip
 import { LocalCallbackServer } from './bot/callback-server'
 import { OrcaWebhookDispatcher, type BotDispatcher } from './bot/webhook-dispatcher'
 import { BridgeEngine } from './bridge-engine'
-import { DiscordGateway, realTimers, type GatewayOptions, type GatewayTimers } from './discord/gateway'
+import {
+  DiscordGateway,
+  GATEWAY_INTENTS,
+  MESSAGE_CONTENT_INTENT,
+  realTimers,
+  type GatewayOptions,
+  type GatewayTimers
+} from './discord/gateway'
 import { DiscordRest, type DiscordOutbound } from './discord/rest'
 import { parseAllowedChannelIds } from './guard'
 import './protocol'
@@ -67,7 +74,8 @@ function parseSettings(raw: Record<string, JsonValue>): BridgeSettings {
       MAX_REQUEST_TIMEOUT_SEC,
       Math.max(MIN_REQUEST_TIMEOUT_SEC, Math.round(num('requestTimeoutSec', DEFAULT_REQUEST_TIMEOUT_SEC)))
     ),
-    autoConnect: typeof raw.autoConnect === 'boolean' ? raw.autoConnect : true
+    autoConnect: typeof raw.autoConnect === 'boolean' ? raw.autoConnect : true,
+    requireMention: typeof raw.requireMention === 'boolean' ? raw.requireMention : true
   }
 }
 
@@ -191,6 +199,8 @@ export class BridgeWorkerController {
       this.orca.settings.onDidChange(() => {
         void this.reloadConfig().then(async () => {
           if (this.settings.autoConnect && this.hasWebhook()) await this.ensureCallbackServer()
+          // Intents are fixed at IDENTIFY, so a requireMention change needs a new session.
+          if (this.gateway && this.gateway.intents !== this.intents()) this.connect()
           this.publish()
         })
       })
@@ -271,7 +281,14 @@ export class BridgeWorkerController {
     )
   }
 
-  /** (Re)starts the Gateway from the stored session, so a restart RESUMEs when Discord allows it. */
+  private intents(): number {
+    return this.settings.requireMention ? GATEWAY_INTENTS : GATEWAY_INTENTS | MESSAGE_CONTENT_INTENT
+  }
+
+  /**
+   * (Re)starts the Gateway from the stored session, so a restart RESUMEs when Discord allows it.
+   * A session opened with other intents is dropped: RESUME would keep its old intents.
+   */
   connect(): { ok: boolean; state: ConnectionState; error?: string } {
     this.disconnect()
     if (!this.token) {
@@ -279,12 +296,18 @@ export class BridgeWorkerController {
       return { ok: false, state: 'unconfigured', error: this.connection.error }
     }
     const token = this.token
+    const intents = this.intents()
+    if (this.session && (this.session.intents ?? GATEWAY_INTENTS) !== intents) {
+      this.session = null
+      void this.persistSession(true)
+    }
     this.rest = this.overrides?.createRest?.(token) ?? new DiscordRest({ token, log: (msg) => this.orca.log(msg) })
     const options: GatewayOptions = {
       token,
       session: this.session,
-      onMessage: (msg) => {
-        void this.engine.handleIncomingMessage(msg).catch((err) => {
+      intents,
+      onMessage: (msg, edited) => {
+        void this.engine.handleIncomingMessage(msg, edited).catch((err) => {
           this.orca.log(`handling Discord message failed: ${err instanceof Error ? err.message : String(err)}`)
         })
       },

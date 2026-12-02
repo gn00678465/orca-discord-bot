@@ -24,6 +24,8 @@ export interface BridgeSettings {
   callbackPort: number
   requestTimeoutSec: number
   autoConnect: boolean
+  /** false: the Owner's unmentioned messages in allowlisted channels also wake the bot (needs MESSAGE_CONTENT). */
+  requireMention: boolean
 }
 
 export interface BotRouteEntry {
@@ -112,6 +114,8 @@ export interface GatewaySession {
   /** READY is not replayed on RESUME, so the bot identity has to survive with the session. */
   botUserId: string
   applicationId: string
+  /** Intents of the IDENTIFY that opened this session; a RESUME cannot change them. Absent: GATEWAY_INTENTS. */
+  intents?: number
 }
 
 export interface ConnectionSnapshot {

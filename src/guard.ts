@@ -123,7 +123,7 @@ export type GuardDecision =
         | 'empty_prompt'
         | 'unknown_harness'
     }
-  | { action: 'ignore'; reason: 'non_user_sender' | 'system_message' | 'not_mentioned' | 'channel_not_allowed' }
+  | { action: 'ignore'; reason: 'non_user_sender' | 'system_message' | 'not_mentioned' | 'channel_not_allowed' | 'pair_in_guild' }
 
 export interface GuardContext {
   ownerState: OwnerPairingState
@@ -132,6 +132,8 @@ export interface GuardContext {
   routes: readonly BotRouteEntry[]
   /** From READY; without it nothing in a guild can count as an @mention, so guilds fail closed. */
   botUserId?: string
+  /** false: the Owner's unmentioned messages in allowlisted channels pass too. */
+  requireMention: boolean
   /** Parent channel when the message is in a thread (resolved by the engine only when needed). */
   parentChannelId?: string
   now: number
@@ -237,8 +239,8 @@ function routeOrReply(text: string, ctx: GuardContext, allowedVia?: string): Gua
 
 /**
  * Access rules: ignore bots and system messages; DMs need the paired Owner (unpaired DMs only
- * accept `/pair`); guild messages need an @mention of this bot, an allowlisted channel (or thread
- * parent) and the Owner as author.
+ * accept `/pair`); guild messages need an @mention of this bot (unless `requireMention` is off),
+ * an allowlisted channel (or thread parent) and the Owner as author.
  */
 export function evaluateIncomingMessage(msg: DiscordMessagePayload, ctx: GuardContext): GuardDecision {
   if (msg.author.bot || msg.webhook_id || msg.author.id === ctx.botUserId) {
@@ -269,12 +271,17 @@ export function evaluateIncomingMessage(msg: DiscordMessagePayload, ctx: GuardCo
     return routeOrReply(text, ctx)
   }
 
-  if (!ctx.botUserId || !(msg.mentions ?? []).some((m) => m.id === ctx.botUserId)) {
+  // Pairing is DM-only; a code typed in a channel must not reach the bot as a prompt.
+  if (isPairCommand(text)) return { action: 'ignore', reason: 'pair_in_guild' }
+  const mentioned = Boolean(ctx.botUserId && (msg.mentions ?? []).some((m) => m.id === ctx.botUserId))
+  if (!ctx.botUserId || (!mentioned && ctx.requireMention)) {
     return { action: 'ignore', reason: 'not_mentioned' }
   }
   const allowedVia = [msg.channel_id, ctx.parentChannelId].find((id) => id && ctx.allowedChannelIds.includes(id))
   if (!allowedVia) return { action: 'ignore', reason: 'channel_not_allowed' }
   if (!ownerState.ownerUserId || msg.author.id !== ownerState.ownerUserId) {
+    // Others' chatter in a mention-free channel is not addressed to the bot; refusing it would answer everyone.
+    if (!mentioned) return { action: 'ignore', reason: 'not_mentioned' }
     return {
       action: 'reply_only',
       reason: 'unauthorized_sender',

@@ -1,18 +1,20 @@
 import { assert, test } from 'orca/testing'
-import { DiscordGateway, GATEWAY_INTENTS, GATEWAY_URL } from './discord/gateway'
+import { DISALLOWED_INTENT_ERROR, DiscordGateway, GATEWAY_INTENTS, GATEWAY_URL, MESSAGE_CONTENT_INTENT } from './discord/gateway'
 import { DISCORD_API_BASE, DiscordRest, routeKey } from './discord/rest'
 import { APP_ID, BOT_ID, FakeTimers, makeMessage, MockSocket } from './mock-discord'
 import type { ConnectionState, GatewaySession } from './types'
 
-function harness(session: GatewaySession | null = null) {
+function harness(session: GatewaySession | null = null, intents?: number) {
   const timers = new FakeTimers()
   const sockets: MockSocket[] = []
   const messages: string[] = []
   const states: ConnectionState[] = []
+  const errors: Array<string | undefined> = []
   const sessions: Array<GatewaySession | null> = []
   const gateway = new DiscordGateway({
     token: 'test-token',
     session,
+    intents,
     timers,
     random: () => 0.5,
     createSocket: (url) => {
@@ -20,11 +22,11 @@ function harness(session: GatewaySession | null = null) {
       sockets.push(s)
       return s
     },
-    onMessage: (m) => messages.push(m.id),
-    onStatus: (s) => states.push(s),
+    onMessage: (m, edited) => messages.push(edited ? `${m.id}:edit` : m.id),
+    onStatus: (s, e) => (states.push(s), errors.push(e)),
     onSession: (s) => sessions.push(s)
   })
-  return { gateway, timers, sockets, messages, states, sessions, last: () => sockets[sockets.length - 1] }
+  return { gateway, timers, sockets, messages, states, errors, sessions, last: () => sockets[sockets.length - 1] }
 }
 
 const READY = {
@@ -132,6 +134,39 @@ test('gateway: zombie connection, RECONNECT, INVALID_SESSION and fatal closes', 
   h.timers.advance(120_000)
   assert.equal(h.sockets.length, 4)
   assert.equal(h.states.at(-1), 'error')
+})
+
+test('gateway: MESSAGE_CONTENT is opt-in, recorded on the session, and 4014 says how to fix it', () => {
+  const h = harness(null, GATEWAY_INTENTS | MESSAGE_CONTENT_INTENT)
+  h.gateway.start()
+  h.last().receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  const identify = h.last().sent[0] as { d: { intents: number } }
+  assert.equal(identify.d.intents, GATEWAY_INTENTS | 32768)
+  h.last().receive(READY)
+  assert.equal(h.sessions.at(-1)?.intents, GATEWAY_INTENTS | 32768)
+
+  h.last().drop(4014, 'Disallowed intent(s).')
+  h.timers.advance(120_000)
+  assert.equal(h.sockets.length, 1)
+  assert.equal(h.states.at(-1), 'error')
+  assert.equal(h.errors.at(-1), DISALLOWED_INTENT_ERROR)
+  assert.match(DISALLOWED_INTENT_ERROR, /Message Content Intent/)
+  assert.match(DISALLOWED_INTENT_ERROR, /requireMention/)
+})
+
+test('gateway: full MESSAGE_UPDATE is delivered as an edit; partial updates are dropped', () => {
+  const h = harness()
+  h.gateway.start()
+  h.last().receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  h.last().receive(READY)
+  h.last().receive({ op: 0, t: 'MESSAGE_UPDATE', s: 2, d: makeMessage({ id: 'm_full' }) })
+  h.last().receive({ op: 0, t: 'MESSAGE_UPDATE', s: 3, d: { id: 'm_embed', channel_id: '1', embeds: [] } })
+  const { content: _c, ...noContent } = makeMessage({ id: 'm_nocontent' })
+  h.last().receive({ op: 0, t: 'MESSAGE_UPDATE', s: 4, d: noContent })
+  const { author: _a, ...noAuthor } = makeMessage({ id: 'm_noauthor' })
+  h.last().receive({ op: 0, t: 'MESSAGE_UPDATE', s: 5, d: noAuthor })
+  assert.deepEqual(h.messages, ['m_full:edit'])
+  assert.equal(h.gateway.getSession()?.seq, 5)
 })
 
 test('rest: 429 waits retry_after and retries; exhausted buckets wait for reset', async () => {

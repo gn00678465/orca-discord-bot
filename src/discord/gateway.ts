@@ -5,6 +5,10 @@ const GATEWAY_QUERY = '/?v=10&encoding=json'
 
 /** GUILD_MESSAGES | DIRECT_MESSAGES. No MESSAGE_CONTENT: DMs and @mentions still carry content. */
 export const GATEWAY_INTENTS = (1 << 9) | (1 << 12)
+/** Privileged: content of unmentioned guild messages. Unless enabled in the Developer Portal, IDENTIFY with it closes 4014. */
+export const MESSAGE_CONTENT_INTENT = 1 << 15
+export const DISALLOWED_INTENT_ERROR =
+  'Discord 拒絕了 Message Content Intent（4014）。到 Developer Portal → Bot → Privileged Gateway Intents 打開 Message Content Intent，或把 plugin 設定 requireMention 改回 true（需要 @bot）。'
 
 /** Close codes after which reconnecting cannot help (bad token, intents, version, sharding). */
 const FATAL_CLOSE_CODES = new Set([4004, 4010, 4011, 4012, 4013, 4014])
@@ -31,7 +35,7 @@ export interface GatewayTimers {
   clearTimeout(handle: unknown): void
 }
 
-/** Raw MESSAGE_CREATE `d`, only the fields the bridge reads. */
+/** Raw MESSAGE_CREATE / MESSAGE_UPDATE `d`, only the fields the bridge reads. */
 export interface DiscordMessagePayload {
   id: string
   channel_id: string
@@ -46,7 +50,9 @@ export interface DiscordMessagePayload {
 export interface GatewayOptions {
   token: string
   session?: GatewaySession | null
-  onMessage: (msg: DiscordMessagePayload) => void
+  /** Defaults to GATEWAY_INTENTS. */
+  intents?: number
+  onMessage: (msg: DiscordMessagePayload, edited: boolean) => void
   onStatus: (state: ConnectionState, error?: string) => void
   /** Called whenever session id, resume URL or seq change; null once the session is gone. */
   onSession: (session: GatewaySession | null) => void
@@ -70,6 +76,7 @@ export const realTimers: GatewayTimers = {
  * zombie detection, RECONNECT, INVALID_SESSION, and exponential backoff between connections.
  */
 export class DiscordGateway {
+  readonly intents: number
   private readonly opts: GatewayOptions
   private readonly timers: GatewayTimers
   private readonly random: () => number
@@ -87,6 +94,7 @@ export class DiscordGateway {
   constructor(opts: GatewayOptions) {
     this.opts = opts
     this.session = opts.session ? { ...opts.session } : null
+    this.intents = opts.intents ?? GATEWAY_INTENTS
     this.timers = opts.timers ?? realTimers
     this.random = opts.random ?? Math.random
     this.log = opts.log ?? (() => undefined)
@@ -166,7 +174,7 @@ export class DiscordGateway {
             op: 2,
             d: {
               token: this.opts.token,
-              intents: GATEWAY_INTENTS,
+              intents: this.intents,
               properties: { os: 'orca', browser: 'orca-discord-bot-bridge', device: 'orca-discord-bot-bridge' }
             }
           })
@@ -207,7 +215,8 @@ export class DiscordGateway {
         resumeUrl: d.resume_gateway_url,
         seq: this.pendingSeq,
         botUserId: d.user.id,
-        applicationId: d.application.id
+        applicationId: d.application.id,
+        intents: this.intents
       }
       this.pendingSeq = null
       this.backoffAttempt = 0
@@ -217,7 +226,12 @@ export class DiscordGateway {
       this.backoffAttempt = 0
       this.opts.onStatus('connected')
     } else if (type === 'MESSAGE_CREATE') {
-      this.opts.onMessage(data as DiscordMessagePayload)
+      this.opts.onMessage(data as DiscordMessagePayload, false)
+    } else if (type === 'MESSAGE_UPDATE') {
+      // An update can be partial (e.g. an embed unfurl without content or author); only full ones are judged.
+      const d = data as Partial<DiscordMessagePayload>
+      const full = typeof d.id === 'string' && typeof d.channel_id === 'string' && typeof d.type === 'number'
+      if (full && typeof d.content === 'string' && typeof d.author?.id === 'string') this.opts.onMessage(d as DiscordMessagePayload, true)
     }
   }
 
@@ -227,7 +241,10 @@ export class DiscordGateway {
     if (this.stopped) return
     if (FATAL_CLOSE_CODES.has(code)) {
       this.endSession()
-      this.opts.onStatus('error', `Discord closed the gateway (${code}${reason ? ` ${reason}` : ''}); check the token and intents`)
+      this.opts.onStatus(
+        'error',
+        code === 4014 ? DISALLOWED_INTENT_ERROR : `Discord closed the gateway (${code}${reason ? ` ${reason}` : ''}); check the token and intents`
+      )
       return
     }
     if (SESSION_ENDING_CLOSE_CODES.has(code)) this.endSession()

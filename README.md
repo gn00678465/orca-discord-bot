@@ -4,7 +4,7 @@
 
 - **進**：plugin 的 worker 常駐，用 Discord Gateway 長連線收訊息。符合規則的訊息 POST 到 Orca Bot 的 `webhook.call` automation。
 - **出**：bot 掛一個零相依的 stdio MCP 工具 `scripts/mcp-bridge.mjs`（worker 會複製到 `~/.orca-discord-bot-bridge/`，見第 3 節）。工具呼叫 plugin 在 `127.0.0.1` 的回呼 HTTP，plugin 再用 Discord REST 發訊息。
-- **誰能叫 bot**：只有配對過的 owner。owner 可以在 DM 直接傳訊息，或在白名單頻道（含其下的討論串）@bot。
+- **誰能叫 bot**：只有配對過的 owner。owner 可以在 DM 直接傳訊息，或在白名單頻道（含其下的討論串）@bot。把 `requireMention` 設成 `false` 後，owner 在白名單頻道不必 @bot。
 - **只收純文字**。附件不轉送。
 
 結構照 [aliuda/orca-lark-bot](https://github.com/aliuda/orca-lark-bot)（MIT）的 Lark 版。沿用的檔案列在 [NOTICE](./NOTICE)。
@@ -27,7 +27,8 @@
 2. 在 **General Information** 記下 **Application ID**。
 3. 到 **Bot** 頁：
    - 按 **Reset Token**，複製 token。token 只會顯示一次。
-   - **Privileged Gateway Intents** 三個都不用開。plugin 只要 `GUILD_MESSAGES` 與 `DIRECT_MESSAGES`，這兩個不是特權 intent。不開 **Message Content Intent** 時，DM 與 @bot 的訊息仍有內容。
+   - **Privileged Gateway Intents** 預設三個都不用開。plugin 只要 `GUILD_MESSAGES` 與 `DIRECT_MESSAGES`，這兩個不是特權 intent。不開 **Message Content Intent** 時，DM 與 @bot 的訊息仍有內容。
+   - 要用免 @ 模式（`requireMention` 設成 `false`）時，才打開 **Message Content Intent**。bot 加入 100 個以上伺服器時，這個 intent 要先經 Discord 審核。
    - 只給自己用時，關掉 **Public Bot**。
 4. 產生邀請連結。把 `<APPLICATION_ID>` 換成上面的 ID：
 
@@ -88,6 +89,7 @@ orca automations create \
   ```
 
 - **Allowed Channel IDs**（`allowedChannelIds`）：可以 @bot 的頻道 ID，用逗號或換行分隔。
+- **Require @mention in Channels**（`requireMention`，預設 `true`）：`true` 時，白名單頻道的訊息要 @bot。`false` 時，owner 在白名單頻道（含討論串）的訊息不 @bot 也會送出。改成 `false` 前，先到 Developer Portal → **Bot** → **Privileged Gateway Intents** 打開 **Message Content Intent**。沒開時 Discord 以 4014 關閉連線，bot 整個連不上，面板會顯示錯誤與修正方式。改這個設定時，worker 會中斷 Gateway，用新的 intent 重新 IDENTIFY。
 
 ### 送到 bot 的 payload
 
@@ -148,7 +150,7 @@ plugin 申請的 capability：`storage:own`、`secrets:own`、`settings:own`、`
 ## 5. 配對 owner
 
 1. 在面板按 **Generate pairing code**，或在命令面板執行 **Discord Bot: Generate Owner Pairing Code**。
-2. 在 Discord 對 bot 傳 DM：`/pair <6 位數配對碼>`。Discord 跳出斜線指令選單時，直接傳 6 位數字也可以。
+2. 在 Discord 對 bot 傳 DM：`/pair <6 位數配對碼>`。Discord 跳出斜線指令選單時，直接傳 6 位數字也可以。配對只在 DM 進行；頻道或討論串裡以 `/pair` 開頭的訊息，bot 一律忽略，不送 webhook，也不回覆。
 3. 配對碼 10 分鐘內有效。錯 5 次後這組作廢，要重新產生。
 4. 配對前，DM 裡的任何文字都不會送到 webhook。配對後，其他人的 DM 只會收到拒絕訊息。
 5. 要換 owner：在面板按 **Revoke owner**，再重新配對。
@@ -158,18 +160,62 @@ plugin 申請的 capability：`storage:own`、`secrets:own`、`settings:own`、`
 | 你傳的訊息 | 結果 |
 | --- | --- |
 | DM 裡的一般文字 | 走預設路由 |
-| 白名單頻道或其討論串裡 `@bot 文字` | 走預設路由。沒 @bot、頻道不在白名單、或不是 owner 時，都不送 webhook |
+| 白名單頻道或其討論串裡 `@bot 文字` | 走預設路由。沒 @bot、頻道不在白名單、或不是 owner 時，都不送 webhook。不是 owner 卻 @bot 時，bot 回一則拒絕訊息 |
+| `requireMention=false` 時，白名單頻道或其討論串裡的一般文字 | owner 傳的走預設路由。其他人的訊息不送 webhook，bot 也不回。白名單外的頻道仍要 @bot，而且照樣不送 |
 | `/ask <內容>`、`/new <內容>` | 走預設路由 |
 | `/new <harness> <內容>` | `<harness>` 對到 `botRoutes` 的名稱時，走那條路由 |
 | `/new <harness> <內容>`，harness 沒設定 | `<harness>` 是 Orca 認得的 agent 名稱（`claude`、`codex`、`antigravity`、`grok`、`opencode`、`omp`、`pi`）卻沒有路由時，bot 回一則訊息列出可用的路由，不送 webhook |
 
 `/new` 後面的第一個詞不是路由名稱、也不是上面的 agent 名稱時，整段都算內容，走預設路由。
 
+**編輯訊息**：訊息送出時沒觸發 bot（例如忘了 @bot），之後編輯補上 @bot，plugin 會把編輯後的內容當新訊息送出。已經送過 webhook 的訊息再編輯，不會重送。只處理建立 15 分鐘內的訊息的編輯。編輯只會觸發「這次會送 webhook」的情況：被拒絕的訊息、`/pair`、只回一句說明的訊息被編輯時，bot 不會再回一次。
+
 每則訊息開一個新的 bot run。收到後，plugin 在原訊息加 ⏳，再回一則進度訊息。完成時進度訊息改成完成，回覆發在下方，⏳ 換成 ✅。超過 `requestTimeoutSec`（預設 600 秒）還沒回時，進度訊息改成逾時；之後才到的結果會發成新訊息。逾時當下 Discord 連不上或拒絕訊息時，Gateway 重新連線（READY 或 RESUMED）後補發一次逾時通知。
 
 webhook 回 408、429 或 5xx 時，plugin 間隔 0、600、1800 ms 重試，共 3 次。
 
 bot 呼叫 `discord_bridge_complete` 或 `discord_bridge_fail` 時，結果沒發到 Discord（Discord 回錯誤或沒連線），工具會回錯誤，請求維持未完成。bot 再呼叫一次就會重送。
+
+## 移除 plugin
+
+Orca plugin API 沒有移除時執行的機制。移除 plugin 後，下面這些東西會留下，要你手動清。照順序做：先讓 bot 不再被叫醒、不再呼叫工具，再移除 plugin。
+
+1. 移除每個 bot 身上的回覆工具。不移除的話，bot 呼叫工具時會因為連不到 plugin 而報錯：
+
+   ```sh
+   orca bot tools rm discord-bridge --bot <BotName>
+   ```
+
+2. 刪除為 Discord 建的 webhook automation。**一定要刪**：拿到網址的人都能叫醒 bot。先用 `orca automations list` 找出 id，再逐條刪除：
+
+   ```sh
+   orca automations list
+   orca automations remove <id>
+   ```
+
+3. 移除 plugin。先用 `orca plugin list` 查 plugin key（從 GitHub 安裝時預期是 `gn00678465.discord-bot-bridge`），再執行：
+
+   ```sh
+   orca plugin uninstall gn00678465.discord-bot-bridge
+   ```
+
+   用 `orca plugin dev load` 載入的開發資料夾，改用 `orca plugin dev unload`。
+
+4. 刪除家目錄的 `.orca-discord-bot-bridge/`。裡面有 `mcp-bridge.mjs` 的複本，以及 `runtime.json` 裡的回呼 token。
+
+   macOS／Linux：
+
+   ```sh
+   rm -rf "$HOME/.orca-discord-bot-bridge"
+   ```
+
+   Windows（PowerShell）：
+
+   ```powershell
+   Remove-Item -Recurse "$env:USERPROFILE\.orca-discord-bot-bridge"
+   ```
+
+5. 在 Discord Developer Portal 處理 application 與 bot：不再使用就刪除 application，要保留就按 **Reset Token** 讓舊 token 失效。
 
 ## 已知限制
 
@@ -179,6 +225,8 @@ bot 呼叫 `discord_bridge_complete` 或 `discord_bridge_fail` 時，結果沒�
 - Orca storage 寫入失敗時，請求狀態可能和實際送出的訊息不一致。
 - 結果重送時，長回覆分成多則訊息，第一次已經發出的段落會再出現一次。
 - 逾時通知發送失敗、Gateway 又在狀態寫入期間重新連線時，補送會延到下一次重新連線。
+- 建立超過 15 分鐘的訊息，編輯後不會觸發。
+- plugin 離線時送出、之後才被編輯的訊息，編輯時若符合規則會送出。
 
 ## 開發與驗證
 
