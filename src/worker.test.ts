@@ -334,3 +334,74 @@ test('a callback that settles before the webhook answers is not overwritten', as
   assert.equal(controller.store.getRequest(requestId)?.status, 'posted')
   assert.equal((controller.engine as unknown as { timers: Map<string, unknown> }).timers.size, 0)
 })
+
+test('a timeout that fired before REST existed is posted once after the Gateway connects', async () => {
+  const t = setup()
+  const msg = makeMessage({ content: 'restart job' })
+  const requestId = 'req_expired'
+  const h = host({
+    [STORAGE_KEYS.requests]: [
+      {
+        requestId,
+        messageId: msg.id,
+        channelId: DM_CHANNEL,
+        chatType: 'dm',
+        conversationKey: 'conv_expired',
+        authorId: OWNER_ID,
+        rawText: 'restart job',
+        promptText: 'restart job',
+        targetBot: 'Tars',
+        status: 'dispatched',
+        progressHistory: [],
+        createdAt: 1,
+        updatedAt: 1,
+        deadlineAt: 2
+      }
+    ],
+    [STORAGE_KEYS.bindings]: [
+      {
+        conversationKey: 'conv_expired',
+        appScope: `discord|${APP_ID}`,
+        channelId: DM_CHANNEL,
+        chatType: 'dm',
+        targetBot: 'Tars',
+        lastRequestId: requestId,
+        lastMessageId: msg.id,
+        createdAt: 1,
+        updatedAt: 1
+      }
+    ]
+  })
+  await mountWorker(main, { host: h })
+  const controller = getActiveBridgeController()!
+  assert.equal(controller.store.getRequest(requestId)?.status, 'timeout', 'not posted while REST is missing')
+  assert.equal(controller.store.getRequest(requestId)?.outcome, 'timeout')
+
+  const timeoutNotices = () => t.rest.sent.filter((m) => /逾時/.test(m.content))
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 20))
+  t.sockets[0].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  t.sockets[0].receive({ op: 0, t: 'RESUMED', s: 9 })
+  await settle()
+  t.sockets[0].receive({ op: 0, t: 'RESUMED', s: 10 })
+  await settle()
+  assert.equal(timeoutNotices().length, 1)
+  assert.equal(timeoutNotices()[0].replyTo, msg.id)
+  assert.equal(controller.store.getRequest(requestId)?.status, 'posted')
+
+  const late = await controller.engine.handleBotComplete({ requestId, answer: 'after restart' })
+  assert.equal(late.delivery, 'new_message')
+})
+
+test('a replayed message whose request was never saved is dispatched; concurrent replays dispatch once', async () => {
+  const t = setup()
+  const msg = makeMessage({ content: 'crashed before the request was saved' })
+  await mountWorker(main, { host: host({ [STORAGE_KEYS.dedupe]: [{ messageId: msg.id, seenAt: 1 }] }) })
+  const engine = getActiveBridgeController()!.engine
+  assert.equal((await engine.handleIncomingMessage({ ...msg })).reason, 'dispatched')
+  assert.equal(t.dispatched.length, 1)
+
+  const twin = makeMessage({ content: 'delivered twice at once' })
+  const both = await Promise.all([engine.handleIncomingMessage({ ...twin }), engine.handleIncomingMessage({ ...twin })])
+  assert.deepEqual(both.map((r) => r.reason).sort(), ['dispatched', 'duplicate_message'])
+  assert.equal(t.dispatched.filter((d) => d.payload.message_id === twin.id).length, 1)
+})

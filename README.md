@@ -149,7 +149,7 @@ plugin 申請的 capability：`storage:own`、`secrets:own`、`settings:own`、`
 
 `/new` 後面的第一個詞不是路由名稱、也不是上面的 agent 名稱時，整段都算內容，走預設路由。
 
-每則訊息開一個新的 bot run。收到後，plugin 在原訊息加 ⏳，再回一則進度訊息。完成時進度訊息改成完成，回覆發在下方，⏳ 換成 ✅。超過 `requestTimeoutSec`（預設 600 秒）還沒回時，進度訊息改成逾時；之後才到的結果會發成新訊息。
+每則訊息開一個新的 bot run。收到後，plugin 在原訊息加 ⏳，再回一則進度訊息。完成時進度訊息改成完成，回覆發在下方，⏳ 換成 ✅。超過 `requestTimeoutSec`（預設 600 秒）還沒回時，進度訊息改成逾時；之後才到的結果會發成新訊息。逾時當下 Discord 連不上或拒絕訊息時，Gateway 重新連線（READY 或 RESUMED）後補發一次逾時通知。
 
 webhook 回 408、429 或 5xx 時，plugin 間隔 0、600、1800 ms 重試，共 3 次。
 
@@ -158,7 +158,9 @@ bot 呼叫 `discord_bridge_complete` 或 `discord_bridge_fail` 時，結果沒�
 ## 已知限制
 
 - plugin 存下 Gateway 序號後、記錄訊息前程序中止時，那則訊息會被略過，不會送到 webhook。
-- plugin 記下訊息 ID（去重）後、送 webhook 前程序中止時，重啟後那個請求不會補送。請求紀錄已經存下時，plugin 會在逾時後告知使用者；請求紀錄還沒存下時，那則訊息會被略過。
+- plugin 存下請求紀錄後、送 webhook 前程序中止時，重啟後不會補送 webhook。plugin 會在逾時後告知使用者。
+- 進度訊息改成「處理中」的編輯和結果的編輯同時在途時，進度訊息可能停在「處理中」。答案仍會以新訊息發出。
+- Orca storage 寫入失敗時，請求狀態可能和實際送出的訊息不一致。
 - 結果重送時，長回覆分成多則訊息，第一次已經發出的段落會再出現一次。
 
 ## 開發與驗證

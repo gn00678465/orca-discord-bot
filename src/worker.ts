@@ -258,7 +258,13 @@ export class BridgeWorkerController {
         })
       },
       onStatus: (state, error) => {
-        if (!this.stopped) this.setConnection(state, error)
+        if (this.stopped) return
+        this.setConnection(state, error)
+        if (state === 'connected') {
+          void this.engine.deliverPendingTimeouts().catch((err) => {
+            this.orca.log(`posting pending timeouts failed: ${err instanceof Error ? err.message : String(err)}`)
+          })
+        }
       },
       onSession: (session) => {
         const changed = session?.sessionId !== this.session?.sessionId

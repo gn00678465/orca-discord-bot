@@ -80,6 +80,14 @@ export class BridgeEngine {
     }
   }
 
+  /** Posts timeout notices that could not reach Discord earlier; called once REST is usable again. */
+  async deliverPendingTimeouts(): Promise<void> {
+    await this.o.store.load()
+    for (const req of this.o.store.listRequests()) {
+      if (req.status === 'timeout') await this.transitionTerminal(req.requestId, 'timeout', {}, false)
+    }
+  }
+
   dispose(): void {
     for (const timer of this.timers.values()) clearTimeout(timer)
     this.timers.clear()
@@ -182,6 +190,9 @@ export class BridgeEngine {
       parentChannelId = await this.resolveParent(msg.channel_id)
     }
 
+    const applicationId = identity.applicationId ?? ''
+    const chatType = msg.guild_id ? 'guild' : 'dm'
+    const senderName = msg.author.global_name || msg.author.username || msg.author.id
     // Only storage writes run inside the gate; Discord and webhook calls happen after it.
     const gated = await this.withOwnerGate(async () => {
       const decision = evaluateIncomingMessage(msg, {
@@ -194,9 +205,33 @@ export class BridgeEngine {
         now: this.now
       })
       if (decision.action === 'ignore') return decision
-      if (!(await this.o.store.claimMessageId(msg.id, this.now))) return null
-      if (decision.action !== 'dispatch' && decision.nextOwnerState) await this.o.store.saveOwnerState(decision.nextOwnerState)
-      return decision
+      if (decision.action !== 'dispatch') {
+        if (!(await this.o.store.claimMessageId(msg.id, this.now))) return null
+        if (decision.nextOwnerState) await this.o.store.saveOwnerState(decision.nextOwnerState)
+        return decision
+      }
+      // The request record itself marks a dispatched message as seen: a separate dedupe write could
+      // survive a crash that the record did not, and the replay would then be dropped.
+      if (this.o.store.hasRequestForMessage(msg.id)) return null
+      const createdAt = this.now
+      const record = await this.o.store.saveRequest({
+        requestId: `req_${randomUUID()}`,
+        messageId: msg.id,
+        channelId: msg.channel_id,
+        chatType,
+        conversationKey: buildConversationKey({ applicationId, targetBot: decision.targetBot, guildId: msg.guild_id, channelId: msg.channel_id }),
+        authorId: msg.author.id,
+        senderName,
+        rawText: stripBotMentions(msg.content, identity.botUserId),
+        promptText: decision.promptText,
+        targetBot: decision.targetBot,
+        status: 'received',
+        progressHistory: [],
+        createdAt,
+        updatedAt: createdAt,
+        deadlineAt: createdAt + Math.max(5, settings.requestTimeoutSec) * 1000
+      })
+      return { ...decision, record }
     })
     if (!gated) {
       this.o.log(`deduped duplicate Discord message ${msg.id}`)
@@ -212,12 +247,7 @@ export class BridgeEngine {
       return { handled: true, reason: decision.action === 'pair_success' ? 'pair_success' : decision.reason }
     }
 
-    const requestId = `req_${randomUUID()}`
-    const createdAt = this.now
-    const targetBot = decision.targetBot
-    const applicationId = identity.applicationId ?? ''
-    const chatType = msg.guild_id ? 'guild' : 'dm'
-    const conversationKey = buildConversationKey({ applicationId, targetBot, guildId: msg.guild_id, channelId: msg.channel_id })
+    const { requestId, createdAt, targetBot, conversationKey } = decision.record
     const existing = this.o.store.getBinding(conversationKey)
     await this.o.store.upsertBinding({
       conversationKey,
@@ -230,24 +260,6 @@ export class BridgeEngine {
       lastMessageId: msg.id,
       createdAt: existing?.createdAt ?? createdAt,
       updatedAt: createdAt
-    })
-    const senderName = msg.author.global_name || msg.author.username || msg.author.id
-    await this.o.store.saveRequest({
-      requestId,
-      messageId: msg.id,
-      channelId: msg.channel_id,
-      chatType,
-      conversationKey,
-      authorId: msg.author.id,
-      senderName,
-      rawText: stripBotMentions(msg.content, identity.botUserId),
-      promptText: decision.promptText,
-      targetBot,
-      status: 'received',
-      progressHistory: [],
-      createdAt,
-      updatedAt: createdAt,
-      deadlineAt: createdAt + Math.max(5, settings.requestTimeoutSec) * 1000
     })
     this.o.onChanged()
 
@@ -517,7 +529,8 @@ export class BridgeEngine {
     retryable: boolean
   ): Promise<string | undefined> {
     const cur = this.o.store.getRequest(requestId)
-    if (!cur || cur.status === 'posted' || cur.outcome || this.settling.has(requestId)) return undefined
+    const pendingTimeout = cur?.status === 'timeout'
+    if (!cur || cur.status === 'posted' || (cur.outcome && !pendingTimeout) || this.settling.has(requestId)) return undefined
     this.settling.add(requestId)
     this.clearTimer(requestId)
     try {
@@ -527,7 +540,7 @@ export class BridgeEngine {
         outcome,
         finalAnswer: detail.finalAnswer ?? cur.finalAnswer,
         errorMessage: detail.errorMessage ?? cur.errorMessage,
-        completedAt: this.now
+        completedAt: cur.completedAt ?? this.now
       }
 
       const rest = this.o.getRest()
@@ -554,7 +567,10 @@ export class BridgeEngine {
         return deliveryError
       }
 
-      if (rest && staged.reacted) {
+      // A timeout notice that never reached Discord keeps status 'timeout' for deliverPendingTimeouts;
+      // the stored outcome already routes a later bot result to deliverLateResult.
+      const unsent = outcome === 'timeout' && deliveryError !== undefined
+      if (rest && staged.reacted && !unsent) {
         await rest.removeOwnReaction(staged.channelId, staged.messageId, WORKING_EMOJI).catch(() => undefined)
       }
       if (rest && outcome === 'completed' && !deliveryError) {
@@ -564,15 +580,15 @@ export class BridgeEngine {
       const postedAt = this.now
       await this.o.store.updateRequest(requestId, (latest) => ({
         ...latest,
-        status: 'posted',
+        status: unsent ? 'timeout' : 'posted',
         outcome,
         finalAnswer: staged.finalAnswer,
         errorMessage: staged.errorMessage,
         completedAt: staged.completedAt,
-        postedAt,
+        postedAt: unsent ? undefined : postedAt,
         updatedAt: postedAt
       }))
-      if (outcome !== 'completed') {
+      if (outcome !== 'completed' && !pendingTimeout) {
         this.o.onNotify?.(
           `Discord Bot 請求${outcome === 'timeout' ? '逾時' : '失敗'}`,
           `${requestId}: ${staged.errorMessage ?? ''}`.slice(0, 140)

@@ -191,6 +191,12 @@ export class BridgeStore {
     return rec ? structuredClone(rec) : undefined
   }
 
+  /** Whether a Discord message already produced a request (notify pushes reuse message ids, so skip them). */
+  hasRequestForMessage(messageId: string): boolean {
+    for (const r of this.requestsMap.values()) if (r.kind !== 'notify' && r.messageId === messageId) return true
+    return false
+  }
+
   listRequests(limit = MAX_REQUEST_RECORDS): BridgeRequestRecord[] {
     return Array.from(this.requestsMap.values())
       .sort((a, b) => b.createdAt - a.createdAt)
