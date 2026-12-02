@@ -193,10 +193,10 @@ Orca plugin API 沒有移除時執行的機制。移除 plugin 後，下面這�
    orca automations remove <id>
    ```
 
-3. 移除 plugin。先用 `orca plugin list` 查 plugin key（預期是 `discord-bot-bridge`），再執行：
+3. 移除 plugin。先用 `orca plugin list` 查 plugin key（從 GitHub 安裝時預期是 `gn00678465.discord-bot-bridge`），再執行：
 
    ```sh
-   orca plugin uninstall discord-bot-bridge
+   orca plugin uninstall gn00678465.discord-bot-bridge
    ```
 
    用 `orca plugin dev load` 載入的開發資料夾，改用 `orca plugin dev unload`。
