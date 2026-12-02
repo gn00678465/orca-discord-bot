@@ -123,7 +123,7 @@ export type GuardDecision =
         | 'empty_prompt'
         | 'unknown_harness'
     }
-  | { action: 'ignore'; reason: 'non_user_sender' | 'system_message' | 'not_mentioned' | 'channel_not_allowed' }
+  | { action: 'ignore'; reason: 'non_user_sender' | 'system_message' | 'not_mentioned' | 'channel_not_allowed' | 'pair_in_guild' }
 
 export interface GuardContext {
   ownerState: OwnerPairingState
@@ -271,6 +271,8 @@ export function evaluateIncomingMessage(msg: DiscordMessagePayload, ctx: GuardCo
     return routeOrReply(text, ctx)
   }
 
+  // Pairing is DM-only; a code typed in a channel must not reach the bot as a prompt.
+  if (isPairCommand(text)) return { action: 'ignore', reason: 'pair_in_guild' }
   const mentioned = Boolean(ctx.botUserId && (msg.mentions ?? []).some((m) => m.id === ctx.botUserId))
   if (!ctx.botUserId || (!mentioned && ctx.requireMention)) {
     return { action: 'ignore', reason: 'not_mentioned' }

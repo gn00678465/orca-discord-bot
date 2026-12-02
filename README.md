@@ -150,7 +150,7 @@ plugin 申請的 capability：`storage:own`、`secrets:own`、`settings:own`、`
 ## 5. 配對 owner
 
 1. 在面板按 **Generate pairing code**，或在命令面板執行 **Discord Bot: Generate Owner Pairing Code**。
-2. 在 Discord 對 bot 傳 DM：`/pair <6 位數配對碼>`。Discord 跳出斜線指令選單時，直接傳 6 位數字也可以。
+2. 在 Discord 對 bot 傳 DM：`/pair <6 位數配對碼>`。Discord 跳出斜線指令選單時，直接傳 6 位數字也可以。配對只在 DM 進行；頻道或討論串裡以 `/pair` 開頭的訊息，bot 一律忽略，不送 webhook，也不回覆。
 3. 配對碼 10 分鐘內有效。錯 5 次後這組作廢，要重新產生。
 4. 配對前，DM 裡的任何文字都不會送到 webhook。配對後，其他人的 DM 只會收到拒絕訊息。
 5. 要換 owner：在面板按 **Revoke owner**，再重新配對。
@@ -168,7 +168,7 @@ plugin 申請的 capability：`storage:own`、`secrets:own`、`settings:own`、`
 
 `/new` 後面的第一個詞不是路由名稱、也不是上面的 agent 名稱時，整段都算內容，走預設路由。
 
-**編輯訊息**：訊息送出時沒觸發 bot（例如忘了 @bot），之後編輯補上 @bot，plugin 會把編輯後的內容當新訊息送出。已經送過 webhook 的訊息再編輯，不會重送。編輯只會觸發「這次會送 webhook」的情況：被拒絕的訊息、`/pair`、只回一句說明的訊息被編輯時，bot 不會再回一次。
+**編輯訊息**：訊息送出時沒觸發 bot（例如忘了 @bot），之後編輯補上 @bot，plugin 會把編輯後的內容當新訊息送出。已經送過 webhook 的訊息再編輯，不會重送。只處理建立 15 分鐘內的訊息的編輯。編輯只會觸發「這次會送 webhook」的情況：被拒絕的訊息、`/pair`、只回一句說明的訊息被編輯時，bot 不會再回一次。
 
 每則訊息開一個新的 bot run。收到後，plugin 在原訊息加 ⏳，再回一則進度訊息。完成時進度訊息改成完成，回覆發在下方，⏳ 換成 ✅。超過 `requestTimeoutSec`（預設 600 秒）還沒回時，進度訊息改成逾時；之後才到的結果會發成新訊息。逾時當下 Discord 連不上或拒絕訊息時，Gateway 重新連線（READY 或 RESUMED）後補發一次逾時通知。
 
@@ -184,7 +184,7 @@ bot 呼叫 `discord_bridge_complete` 或 `discord_bridge_fail` 時，結果沒�
 - Orca storage 寫入失敗時，請求狀態可能和實際送出的訊息不一致。
 - 結果重送時，長回覆分成多則訊息，第一次已經發出的段落會再出現一次。
 - 逾時通知發送失敗、Gateway 又在狀態寫入期間重新連線時，補送會延到下一次重新連線。
-- 編輯是否重送，看的是請求紀錄。紀錄只留最近 200 筆；更早送出的訊息被編輯時，會再送一次 webhook。
+- 建立超過 15 分鐘的訊息，編輯後不會觸發。
 - plugin 離線時送出、之後才被編輯的訊息，編輯時若符合規則會送出。
 
 ## 開發與驗證

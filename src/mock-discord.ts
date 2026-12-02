@@ -14,9 +14,14 @@ export const GUILD_ID = '500000000000000001'
 
 let nextId = 1
 
+/** A unique snowflake id whose encoded creation time is `ms`. */
+export function snowflakeAt(ms: number): string {
+  return String((BigInt(ms - 1420070400000) << 22n) + BigInt(nextId++))
+}
+
 export function makeMessage(overrides: Partial<DiscordMessagePayload> = {}): DiscordMessagePayload {
   return {
-    id: `6000000000000${String(nextId++).padStart(5, '0')}`,
+    id: snowflakeAt(Date.now()),
     channel_id: DM_CHANNEL,
     type: 0,
     content: 'hello',

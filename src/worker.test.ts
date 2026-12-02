@@ -16,9 +16,11 @@ import {
   MockDiscordRest,
   MockSocket,
   OWNER_ID,
+  snowflakeAt,
   THREAD_IN_ALLOWED
 } from './mock-discord'
-import { STORAGE_KEYS } from './store'
+import { BridgeStore, EDIT_WINDOW_MS, STORAGE_KEYS } from './store'
+import type { BridgeRequestRecord } from './types'
 import * as main from './worker'
 import { getActiveBridgeController, SECRET_BOT_TOKEN, setWorkerTestOverrides } from './worker'
 
@@ -609,3 +611,66 @@ test('Gateway MESSAGE_UPDATE reaches the engine as an edit; partial updates do n
   await settle()
   assert.equal(t.dispatched.length, 1)
 })
+
+test('edits of messages created more than 15 minutes ago are ignored, even if they never dispatched', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host() })
+  const engine = getActiveBridgeController()!.engine
+  const old = unmentioned('late fix', { id: snowflakeAt(Date.now() - EDIT_WINDOW_MS - 60_000) })
+  assert.equal((await engine.handleIncomingMessage(old)).reason, 'not_mentioned')
+  const edited = { ...old, content: `<@${BOT_ID}> late fix`, mentions: [{ id: BOT_ID }] }
+  assert.equal((await engine.handleIncomingMessage(edited, true)).reason, 'edit_too_old')
+  assert.equal((await engine.handleIncomingMessage({ ...edited, id: 'not-a-snowflake' }, true)).reason, 'edit_too_old')
+  assert.equal(t.dispatched.length, 0)
+})
+
+test('a dispatched message edited within 15 minutes is not resent after 200 newer requests', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host() })
+  const engine = getActiveBridgeController()!.engine
+  const first = makeMessage({ content: 'first' })
+  assert.equal((await engine.handleIncomingMessage(first)).reason, 'dispatched')
+  for (let i = 0; i < 205; i++) await engine.handleIncomingMessage(makeMessage({ content: `n${i}` }))
+  assert.equal(t.dispatched.length, 206)
+  assert.equal((await engine.handleIncomingMessage({ ...first, content: 'first, edited' }, true)).reason, 'duplicate_message')
+  assert.equal(t.dispatched.length, 206)
+})
+
+test('request records past the edit window are evicted down to 200; younger ones are kept', async () => {
+  const mem = new Map<string, unknown>()
+  const store = new BridgeStore({ get: async (k) => (mem.get(k) ?? null) as never, set: async (k, v) => void mem.set(k, v), delete: async (k) => void mem.delete(k) })
+  const save = (i: number, createdAt: number) =>
+    store.saveRequest({ requestId: `r${i}`, messageId: `m${i}`, status: 'dispatched', createdAt } as BridgeRequestRecord)
+  const t0 = 1_800_000_000_000
+  for (let i = 0; i < 250; i++) await save(i, t0 + i)
+  assert.equal(store.listRequests(1000).length, 250, 'all inside the window')
+  await save(250, t0 + EDIT_WINDOW_MS + 100)
+  assert.equal(store.listRequests(1000).length, 200)
+  assert.equal(store.hasRequestForMessage('m249'), true)
+  assert.equal(store.hasRequestForMessage('m0'), false)
+})
+
+for (const mentionFree of [false, true]) {
+  test(`requireMention=${!mentionFree}: /pair in a channel or thread is ignored silently, created or edited, with or without @`, async () => {
+    const t = setup()
+    t.rest.channels.set(THREAD_IN_ALLOWED, { id: THREAD_IN_ALLOWED, type: 11, parent_id: ALLOWED_CHANNEL })
+    await mountWorker(main, { host: mentionFree ? mentionFreeHost() : host() })
+    ;(getActiveBridgeController() as unknown as { session: unknown }).session = SESSION
+    const engine = getActiveBridgeController()!.engine
+    const plain = guildMessage('hello there')
+    const msgs = [
+      guildMessage('/pair 123456'),
+      unmentioned('/pair 123456'),
+      guildMessage('/pair 123456', { channel_id: THREAD_IN_ALLOWED }),
+      { ...plain, content: `<@${BOT_ID}> /pair 654321` }
+    ]
+    for (const msg of msgs) {
+      for (const edited of [false, true]) {
+        const res = await engine.handleIncomingMessage(msg, edited)
+        assert.equal(res.reason, 'pair_in_guild', `${msg.content} edited=${edited}`)
+      }
+    }
+    assert.equal(t.dispatched.length, 0)
+    assert.equal(t.rest.sent.length, 0)
+  })
+}

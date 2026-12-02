@@ -24,6 +24,8 @@ export const STORAGE_KEYS = {
 const MAX_DEDUPE_ENTRIES = 1000
 const MAX_BINDING_ENTRIES = 500
 const MAX_REQUEST_RECORDS = 200
+/** Edits of messages older than this are ignored; younger dispatched messages must keep their record. */
+export const EDIT_WINDOW_MS = 15 * 60 * 1000
 
 interface DedupeEntry {
   messageId: string
@@ -211,12 +213,16 @@ export class BridgeStore {
       if (this.requestsMap.size > MAX_REQUEST_RECORDS) {
         // Evict settled records (posted requests, notify pushes) first so a burst of proactive
         // notifications never pushes an in-flight request out before its Bot callback arrives.
-        const ordered = Array.from(this.requestsMap.values()).sort((a, b) => {
-          const aSettled = a.status === 'posted' ? 0 : 1
-          const bSettled = b.status === 'posted' ? 0 : 1
-          return aSettled - bSettled || a.createdAt - b.createdAt
-        })
-        const overflow = ordered.length - MAX_REQUEST_RECORDS
+        // Records still inside the edit window are what stops an edit from resending, so they are never evicted.
+        const editableAfter = record.createdAt - EDIT_WINDOW_MS
+        const ordered = Array.from(this.requestsMap.values())
+          .filter((r) => r.kind === 'notify' || r.createdAt <= editableAfter)
+          .sort((a, b) => {
+            const aSettled = a.status === 'posted' ? 0 : 1
+            const bSettled = b.status === 'posted' ? 0 : 1
+            return aSettled - bSettled || a.createdAt - b.createdAt
+          })
+        const overflow = Math.min(ordered.length, this.requestsMap.size - MAX_REQUEST_RECORDS)
         for (let i = 0; i < overflow; i++) {
           this.requestsMap.delete(ordered[i].requestId)
         }

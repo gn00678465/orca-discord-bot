@@ -15,13 +15,19 @@ import {
   stripBotMentions
 } from './guard'
 import { resolveBotRoutes } from './routes'
-import type { BridgeStore } from './store'
+import { EDIT_WINDOW_MS, type BridgeStore } from './store'
 import type { BridgeRequestRecord, BridgeSettings, ConversationBinding } from './types'
 
 const WORKING_EMOJI = '⏳'
 const DONE_EMOJI = '✅'
 /** Discord thread channel types: announcement, public and private threads. */
 const THREAD_TYPES = new Set([10, 11, 12])
+const DISCORD_EPOCH_MS = 1420070400000
+
+/** Creation time encoded in a Discord snowflake id; NaN for anything that is not one. */
+function snowflakeTime(id: string): number {
+  return /^\d+$/.test(id) ? Number(BigInt(id) >> 22n) + DISCORD_EPOCH_MS : NaN
+}
 
 export interface BridgeEngineOptions {
   store: BridgeStore
@@ -183,6 +189,8 @@ export class BridgeEngine {
     msg: DiscordMessagePayload,
     edited = false
   ): Promise<{ handled: boolean; reason?: string; requestId?: string }> {
+    // Written as a negation so a NaN (non-snowflake id) also counts as too old.
+    if (edited && !(this.now - snowflakeTime(msg.id) <= EDIT_WINDOW_MS)) return { handled: false, reason: 'edit_too_old' }
     await this.o.store.load()
     const settings = this.o.getSettings()
     const identity = this.o.getIdentity()
