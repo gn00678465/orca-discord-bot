@@ -3,7 +3,7 @@
 把 Discord bot 收到的訊息交給本機的 Orca Bot，再把 bot 的回覆發回原頻道或討論串。
 
 - **進**：plugin 的 worker 常駐，用 Discord Gateway 長連線收訊息。符合規則的訊息 POST 到 Orca Bot 的 `webhook.call` automation。
-- **出**：bot 掛一個零相依的 stdio MCP 工具 `scripts/mcp-bridge.mjs`。工具呼叫 plugin 在 `127.0.0.1` 的回呼 HTTP，plugin 再用 Discord REST 發訊息。
+- **出**：bot 掛一個零相依的 stdio MCP 工具 `scripts/mcp-bridge.mjs`（worker 會複製到 `~/.orca-discord-bot-bridge/`，見第 3 節）。工具呼叫 plugin 在 `127.0.0.1` 的回呼 HTTP，plugin 再用 Discord REST 發訊息。
 - **誰能叫 bot**：只有配對過的 owner。owner 可以在 DM 直接傳訊息，或在白名單頻道（含其下的討論串）@bot。
 - **只收純文字**。附件不轉送。
 
@@ -95,11 +95,27 @@ orca automations create \
 
 ## 3. 為 bot 掛 MCP 工具
 
-`<PLUGIN_DIR>` 換成這個 plugin 的資料夾。路徑有空白時保留單引號。
+worker 每次啟動都會把 `scripts/mcp-bridge.mjs` 複製到 `~/.orca-discord-bot-bridge/mcp-bridge.mjs`（和 `runtime.json` 同一個資料夾）。plugin 的安裝資料夾帶內容雜湊，每次更新都會換；這份複本的路徑不會變。面板的 **MCP script** 列出實際路徑。複製失敗時面板會出現黃色提示，狀態列的提示文字也會寫原因，舊的複本照常可用。
+
+每個 bot 只要設定一次，plugin 更新後不必重跑。路徑要寫絕對路徑，不要寫 `~`。
+
+macOS／Linux（`$HOME` 由 shell 展開）：
 
 ```sh
-orca bot tools add "node '<PLUGIN_DIR>/scripts/mcp-bridge.mjs'" --name discord-bridge --bot <BotName> --json
+orca bot tools add "node '$HOME/.orca-discord-bot-bridge/mcp-bridge.mjs'" --name discord-bridge --bot <BotName> --json
 ```
+
+Windows（PowerShell）。先印出家目錄，再把路徑換成正斜線：
+
+```powershell
+node -p "require('os').homedir()"
+# 例如印出 C:\Users\alice，指令就寫：
+orca bot tools add "node 'C:/Users/alice/.orca-discord-bot-bridge/mcp-bridge.mjs'" --name discord-bridge --bot <BotName> --json
+```
+
+用 `orca bot tools --bot <BotName>` 確認 `discord-bridge` 已列出。之前用 plugin 安裝資料夾路徑加過的，先執行 `orca bot tools rm discord-bridge --bot <BotName>`，再用上面的指令加一次。
+
+為什麼不用 plugin manifest 的 `mcpServers` 自動提供：Orca（查證版本 1.4.282）的這個功能要在啟動 Orca 時設環境變數 `ORCA_MCP_SERVERS=1` 才會開，每個 bot 還要另外打開「Your MCP servers」；而且 manifest 的 `command` 與 `args` 原樣交出，沒有代表 plugin 資料夾的變數，指不到 `scripts/mcp-bridge.mjs`。
 
 | 工具 | 參數 | 作用 |
 | --- | --- | --- |

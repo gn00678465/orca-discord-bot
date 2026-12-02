@@ -1,9 +1,10 @@
 import { spawn } from 'node:child_process'
-import { readFile, stat } from 'node:fs/promises'
+import { mkdir, readFile, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { assert, test } from 'orca/testing'
+import { BRIDGE_SCRIPT_SOURCE, installBridgeScript } from './bot/bridge-script'
 import { LocalCallbackServer, type CallbackHandlers } from './bot/callback-server'
 import { OrcaWebhookDispatcher, type BotDispatchPayload } from './bot/webhook-dispatcher'
 
@@ -29,6 +30,24 @@ function recordingHandlers() {
   }
   return { seen, handlers }
 }
+
+test('bridge script install copies the bundled script and overwrites a stale copy', async () => {
+  const target = join(tmpdir(), `orca-discord-bridge-script-${process.pid}-${Date.now()}`, 'mcp-bridge.mjs')
+  const source = await readFile(BRIDGE_SCRIPT_SOURCE, 'utf8')
+  assert.equal(await installBridgeScript(target), null)
+  assert.equal(await readFile(target, 'utf8'), source)
+  await writeFile(target, 'stale')
+  assert.equal(await installBridgeScript(target), null)
+  assert.equal(await readFile(target, 'utf8'), source)
+})
+
+test('bridge script install reports a failed rename instead of throwing', async () => {
+  const target = join(tmpdir(), `orca-discord-bridge-script-dir-${process.pid}-${Date.now()}`)
+  await mkdir(target, { recursive: true })
+  const error = await installBridgeScript(target)
+  assert.ok(error)
+  assert.equal((await stat(target)).mode & 0o170000, 0o040000, 'the existing entry is left in place')
+})
 
 test('callback server: loopback only, 0600 runtime file, wrong bearer rejected', async () => {
   const runtimeFilePath = join(tmpdir(), `orca-discord-bridge-auth-${process.pid}-${Date.now()}`, 'runtime.json')

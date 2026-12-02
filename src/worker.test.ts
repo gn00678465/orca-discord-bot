@@ -1,3 +1,6 @@
+import { mkdir } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
 import type { BridgeEngine } from './bridge-engine'
 import type { BotDispatchOptions, BotDispatchPayload } from './bot/webhook-dispatcher'
@@ -27,6 +30,7 @@ function setup(
     timers?: FakeTimers
     dispatchStatus?: () => boolean
     beforeDispatchReturns?: (payload: BotDispatchPayload) => Promise<void>
+    bridgeScriptPath?: string | null
   } = {}
 ) {
   const rest = new MockDiscordRest()
@@ -57,6 +61,7 @@ function setup(
       }
     }),
     startCallbackServer: false,
+    bridgeScriptPath: options.bridgeScriptPath ?? null,
     now: options.now,
     timers: options.timers
   })
@@ -106,6 +111,17 @@ test('worker restart resumes the stored Gateway session instead of identifying',
   await mountWorker(main, { host: h })
   t.sockets[1].receive({ op: 10, d: { heartbeat_interval: 1000 } })
   assert.deepEqual(t.sockets[1].sent[0], { op: 6, d: { token: 'test-token', session_id: 'sess_1', seq: 9 } })
+})
+
+test('worker still starts when the MCP script copy fails and the snapshot shows why', async () => {
+  // A directory at the target makes the rename fail, like a locked file on Windows.
+  const target = join(tmpdir(), `orca-discord-bridge-locked-${process.pid}-${Date.now()}`)
+  await mkdir(target, { recursive: true })
+  setup({ bridgeScriptPath: target })
+  await mountWorker(main, { host: host() })
+  const script = getActiveBridgeController()?.getSnapshot().bridgeScript
+  assert.equal(script?.path, target)
+  assert.ok(script?.error)
 })
 
 test('a seq skipped by the persist throttle is written when the window ends; stop leaves no timer', async () => {

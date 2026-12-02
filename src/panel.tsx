@@ -60,13 +60,19 @@ export default function Panel() {
       </Row>
       {s.connection.error ? <Callout tone="danger">{s.connection.error}</Callout> : null}
       {err ? <Callout tone="danger">{err}</Callout> : null}
+      {s.bridgeScript?.error ? (
+        <Callout tone="warning">
+          MCP 腳本沒有更新到 {s.bridgeScript.path}：{s.bridgeScript.error}
+        </Callout>
+      ) : null}
       <KeyValue
         items={[
           { label: 'Bot token', value: s.hasToken ? 'saved' : 'missing' },
           { label: 'Owner', value: s.ownerPaired ? 'paired' : 'not paired' },
           { label: 'Webhook', value: s.webhookConfigured ? s.routes.filter((r) => r.webhookConfigured).map((r) => r.name).join(', ') : 'missing' },
           { label: 'Channels', value: String(s.allowedChannelIds.length) },
-          { label: 'In flight', value: String(s.stats.inFlight) }
+          { label: 'In flight', value: String(s.stats.inFlight) },
+          ...(s.bridgeScript ? [{ label: 'MCP script', value: s.bridgeScript.path }] : [])
         ]}
       />
       <Input
