@@ -176,6 +176,47 @@ webhook 回 408、429 或 5xx 時，plugin 間隔 0、600、1800 ms 重試，共
 
 bot 呼叫 `discord_bridge_complete` 或 `discord_bridge_fail` 時，結果沒發到 Discord（Discord 回錯誤或沒連線），工具會回錯誤，請求維持未完成。bot 再呼叫一次就會重送。
 
+## 移除 plugin
+
+Orca plugin API 沒有移除時執行的機制。移除 plugin 後，下面這些東西會留下，要你手動清。照順序做：先讓 bot 不再被叫醒、不再呼叫工具，再移除 plugin。
+
+1. 移除每個 bot 身上的回覆工具。不移除的話，bot 呼叫工具時會因為連不到 plugin 而報錯：
+
+   ```sh
+   orca bot tools rm discord-bridge --bot <BotName>
+   ```
+
+2. 刪除為 Discord 建的 webhook automation。**一定要刪**：拿到網址的人都能叫醒 bot。先用 `orca automations list` 找出 id，再逐條刪除：
+
+   ```sh
+   orca automations list
+   orca automations remove <id>
+   ```
+
+3. 移除 plugin。先用 `orca plugin list` 查 plugin key（預期是 `discord-bot-bridge`），再執行：
+
+   ```sh
+   orca plugin uninstall discord-bot-bridge
+   ```
+
+   用 `orca plugin dev load` 載入的開發資料夾，改用 `orca plugin dev unload`。
+
+4. 刪除家目錄的 `.orca-discord-bot-bridge/`。裡面有 `mcp-bridge.mjs` 的複本，以及 `runtime.json` 裡的回呼 token。
+
+   macOS／Linux：
+
+   ```sh
+   rm -rf "$HOME/.orca-discord-bot-bridge"
+   ```
+
+   Windows（PowerShell）：
+
+   ```powershell
+   Remove-Item -Recurse "$env:USERPROFILE\.orca-discord-bot-bridge"
+   ```
+
+5. 在 Discord Developer Portal 處理 application 與 bot：不再使用就刪除 application，要保留就按 **Reset Token** 讓舊 token 失效。
+
 ## 已知限制
 
 - plugin 存下 Gateway 序號後、記錄訊息前程序中止時，那則訊息會被略過，不會送到 webhook。
