@@ -1,0 +1,19 @@
+This project reuses code from aliuda/orca-lark-bot
+(https://github.com/aliuda/orca-lark-bot, commit a5eeaf7), licensed under the MIT License,
+Copyright (c) 2026 aliuda. The full license text is in LICENSE.
+
+Copied with renames and small edits:
+  src/routes.ts                  <- src/routes.ts
+  src/store.ts                   <- src/store.ts
+  src/bot/webhook-dispatcher.ts  <- src/bot/webhook-dispatcher.ts
+  src/bot/callback-server.ts     <- src/bot/callback-server.ts (HTTP /mcp endpoint removed)
+  scripts/mcp-bridge.mjs         <- scripts/mcp-bridge.mjs (tools renamed discord_bridge_*)
+  src/node-builtins.d.ts         <- src/node-builtins.d.ts
+
+Rewritten after the Lark structure:
+  src/guard.ts         <- src/guard.ts (pairing and owner rules)
+  src/bridge-engine.ts <- src/bridge-engine.ts (request lifecycle, timeout, late results)
+  src/worker.ts        <- src/worker.ts
+  README.md            <- README.md (owner setup steps and automation prompt)
+
+New for Discord: src/discord/gateway.ts, src/discord/rest.ts, src/discord/format.ts, src/panel.tsx.

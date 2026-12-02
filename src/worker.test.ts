@@ -1,0 +1,237 @@
+import { afterEach, assert, mockHost, mountWorker, test } from 'orca/testing'
+import type { BotDispatchOptions, BotDispatchPayload } from './bot/webhook-dispatcher'
+import { DiscordGateway, type GatewayOptions } from './discord/gateway'
+import {
+  ALLOWED_CHANNEL,
+  APP_ID,
+  BOT_ID,
+  DM_CHANNEL,
+  FakeTimers,
+  guildMessage,
+  makeMessage,
+  MockDiscordRest,
+  MockSocket,
+  OWNER_ID,
+  THREAD_IN_ALLOWED
+} from './mock-discord'
+import { STORAGE_KEYS } from './store'
+import * as main from './worker'
+import { getActiveBridgeController, SECRET_BOT_TOKEN, setWorkerTestOverrides } from './worker'
+
+const SESSION = { sessionId: 'sess_1', resumeUrl: 'wss://resume.example', seq: 7, botUserId: BOT_ID, applicationId: APP_ID }
+
+function setup(options: { now?: () => number; dispatchStatus?: () => boolean } = {}) {
+  const rest = new MockDiscordRest()
+  const dispatched: Array<{ payload: BotDispatchPayload; webhookUrl?: string }> = []
+  const gatewayOptions: GatewayOptions[] = []
+  const sockets: MockSocket[] = []
+  setWorkerTestOverrides({
+    createRest: () => rest,
+    createGateway: (opts) => {
+      gatewayOptions.push(opts)
+      return new DiscordGateway({
+        ...opts,
+        timers: new FakeTimers(),
+        createSocket: (url) => {
+          const s = new MockSocket(url)
+          sockets.push(s)
+          return s
+        }
+      })
+    },
+    createDispatcher: () => ({
+      async dispatch(payload: BotDispatchPayload, opts?: BotDispatchOptions) {
+        dispatched.push({ payload, webhookUrl: opts?.webhookUrl })
+        return options.dispatchStatus?.() === false
+          ? { accepted: false, error: 'Orca Webhook 回傳 HTTP 503（已嘗試 3 次）' }
+          : { accepted: true, statusCode: 200 }
+      }
+    }),
+    startCallbackServer: false,
+    now: options.now
+  })
+  return { rest, dispatched, gatewayOptions, sockets }
+}
+
+function host(storage: Record<string, unknown> = {}) {
+  return mockHost({
+    settings: {
+      targetBot: 'Tars',
+      webhookUrl: 'https://hooks.example/default',
+      botRoutes: 'codex=https://hooks.example/codex',
+      allowedChannelIds: ALLOWED_CHANNEL,
+      requestTimeoutSec: 600,
+      autoConnect: true
+    },
+    secrets: { [SECRET_BOT_TOKEN]: 'test-token' },
+    storage: {
+      [STORAGE_KEYS.gateway]: SESSION,
+      [STORAGE_KEYS.owner]: { ownerUserId: OWNER_ID, ownerDmChannelId: DM_CHANNEL, pairedAt: 1 },
+      ...storage
+    } as never
+  })
+}
+
+afterEach(async () => {
+  await main.deactivate()
+  setWorkerTestOverrides(null)
+})
+
+test('worker restart resumes the stored Gateway session instead of identifying', async () => {
+  const t = setup()
+  const h = host()
+  await mountWorker(main, { host: h })
+  assert.equal(t.gatewayOptions[0].session?.sessionId, 'sess_1')
+  t.sockets[0].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  assert.equal(t.sockets[0].sent[0].op, 6, 'RESUME, not IDENTIFY')
+  t.sockets[0].receive({ op: 0, t: 'RESUMED', s: 9 })
+
+  await main.deactivate()
+  assert.equal(t.sockets[0].closedWith, 4000)
+  const persisted = h.data().storage[STORAGE_KEYS.gateway] as { sessionId: string; seq: number }
+  assert.equal(persisted.sessionId, 'sess_1')
+  assert.equal(persisted.seq, 9)
+
+  // Second activation on the same storage: RESUME again with the newer seq.
+  await mountWorker(main, { host: h })
+  t.sockets[1].receive({ op: 10, d: { heartbeat_interval: 1000 } })
+  assert.deepEqual(t.sockets[1].sent[0], { op: 6, d: { token: 'test-token', session_id: 'sess_1', seq: 9 } })
+})
+
+test('duplicate Gateway delivery reaches the webhook once; reply chunks stay under 2000', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host() })
+  const engine = getActiveBridgeController()!.engine
+  const msg = guildMessage('/new codex review the diff')
+
+  const first = await engine.handleIncomingMessage(msg)
+  const replay = await engine.handleIncomingMessage({ ...msg })
+  assert.equal(first.reason, 'dispatched')
+  assert.equal(replay.reason, 'duplicate_message')
+  assert.equal(t.dispatched.length, 1)
+  const { payload, webhookUrl } = t.dispatched[0]
+  assert.equal(webhookUrl, 'https://hooks.example/codex')
+  assert.equal(payload.target_bot, 'codex')
+  assert.equal(payload.text, 'review the diff')
+  assert.equal(payload.chat_type, 'guild')
+  assert.match(payload.conversation_key, /^conv_[0-9a-f]{32}$/)
+  assert.equal(JSON.stringify(payload).includes('test-token'), false)
+  assert.equal(JSON.stringify(payload).includes(ALLOWED_CHANNEL), false)
+
+  // ⏳ reaction and a progress message replying to the original.
+  assert.deepEqual(t.rest.reactions[0], { op: 'add', messageId: msg.id, emoji: '⏳' })
+  assert.equal(t.rest.sent[0].replyTo, msg.id)
+
+  const answer = Array.from({ length: 60 }, (_, i) => `line ${i} ${'z'.repeat(80)}`).join('\n')
+  const res = await engine.handleBotComplete({ requestId: payload.request_id, answer })
+  assert.equal(res.ok, true)
+  const replies = t.rest.sent.slice(1)
+  assert.ok(replies.length >= 3)
+  for (const r of replies) {
+    assert.ok(r.content.length <= 2000)
+    assert.equal(r.channelId, ALLOWED_CHANNEL)
+  }
+  assert.equal(replies[0].replyTo, msg.id)
+  assert.equal(replies.map((r) => r.content).join('\n'), answer)
+  assert.deepEqual(t.rest.reactions.slice(1), [
+    { op: 'remove', messageId: msg.id, emoji: '⏳' },
+    { op: 'add', messageId: msg.id, emoji: '✅' }
+  ])
+  assert.equal((await engine.handleBotComplete({ requestId: payload.request_id, answer: 'again' })).code, 'already_settled')
+})
+
+test('unknown harness and unpaired senders never reach the webhook', async () => {
+  const t = setup()
+  await mountWorker(main, { host: host({ [STORAGE_KEYS.owner]: {} }) })
+  const engine = getActiveBridgeController()!.engine
+  await engine.handleIncomingMessage(makeMessage({ content: 'please run' }))
+  assert.equal(t.dispatched.length, 0)
+  assert.match(t.rest.sent[0].content, /配對/)
+
+  const { code } = await engine.createPairingCode()
+  await engine.handleIncomingMessage(makeMessage({ content: `/pair ${code}` }))
+  assert.equal(t.dispatched.length, 0)
+  await engine.handleIncomingMessage(makeMessage({ content: '/new grok hi' }))
+  assert.equal(t.dispatched.length, 0)
+  assert.match(t.rest.sent.at(-1)!.content, /`Tars`、`codex`/)
+  await engine.handleIncomingMessage(makeMessage({ content: '/ask hi' }))
+  assert.equal(t.dispatched.length, 1)
+  assert.equal(t.dispatched[0].webhookUrl, 'https://hooks.example/default')
+})
+
+test('thread under an allowlisted channel is resolved through REST and dispatched', async () => {
+  const t = setup()
+  t.rest.channels.set(THREAD_IN_ALLOWED, { id: THREAD_IN_ALLOWED, type: 11, parent_id: ALLOWED_CHANNEL })
+  await mountWorker(main, { host: host() })
+  const engine = getActiveBridgeController()!.engine
+  const res = await engine.handleIncomingMessage(guildMessage('in thread', { channel_id: THREAD_IN_ALLOWED }))
+  assert.equal(res.reason, 'dispatched')
+  assert.equal(t.dispatched[0].payload.thread_id, THREAD_IN_ALLOWED)
+  // Unmentioned chatter costs no REST call and no storage write.
+  const quiet = await engine.handleIncomingMessage(guildMessage('x', { content: 'x', mentions: [], channel_id: '999999999999999999' }))
+  assert.equal(quiet.reason, 'not_mentioned')
+})
+
+test('timeout is announced in place and a late result arrives as a new message', async () => {
+  let now = 1_800_000_000_000
+  const t = setup({ now: () => now })
+  await mountWorker(main, { host: host() })
+  const engine = getActiveBridgeController()!.engine
+  const msg = makeMessage({ content: 'long job' })
+  await engine.handleIncomingMessage(msg)
+  const requestId = t.dispatched[0].payload.request_id
+  const progressId = t.rest.sent[0].id
+
+  now += 601_000
+  assert.equal(await engine.handleTimeout(requestId), true)
+  assert.match(t.rest.edits.at(-1)!.content, /逾時/)
+  assert.equal(t.rest.edits.at(-1)!.messageId, progressId)
+  const sentBefore = t.rest.sent.length
+
+  const late = await engine.handleBotComplete({ requestId, answer: 'finally done' })
+  assert.equal(late.ok, true)
+  assert.equal(late.delivery, 'new_message')
+  const lateMsg = t.rest.sent[sentBefore]
+  assert.match(lateMsg.content, /finally done/)
+  assert.equal(lateMsg.channelId, DM_CHANNEL)
+  assert.equal(lateMsg.replyTo, msg.id)
+  assert.equal((await engine.handleBotComplete({ requestId, answer: 'twice' })).code, 'already_settled')
+})
+
+test('webhook failure is reported in Discord without the webhook URL', async () => {
+  const t = setup({ dispatchStatus: () => false })
+  await mountWorker(main, { host: host() })
+  const engine = getActiveBridgeController()!.engine
+  await engine.handleIncomingMessage(makeMessage({ content: 'x' }))
+  const shown = [...t.rest.sent.map((m) => m.content), ...t.rest.edits.map((m) => m.content)].join('\n')
+  assert.match(shown, /HTTP 503/)
+  assert.equal(shown.includes('hooks.example'), false)
+})
+
+test('notify reaches the owner DM by conversation_key and refuses a de-listed channel', async () => {
+  const t = setup()
+  const h = host()
+  await mountWorker(main, { host: h })
+  const engine = getActiveBridgeController()!.engine
+  await engine.handleIncomingMessage(makeMessage({ content: 'dm job' }))
+  await engine.handleIncomingMessage(guildMessage('channel job'))
+  const [dm, guild] = t.dispatched.map((d) => d.payload.conversation_key)
+
+  const ok = await engine.handleBotNotify({ conversationKey: dm, text: 'async result' })
+  assert.equal(ok.ok, true)
+  assert.equal(t.rest.sent.at(-1)!.channelId, DM_CHANNEL)
+
+  assert.equal((await engine.handleBotNotify({ conversationKey: 'conv_missing', text: 'x' })).code, 'not_found')
+
+  // Restart with the channel removed from the allowlist: the stored conversation is unreachable.
+  await main.deactivate()
+  const delisted = mockHost({
+    settings: { targetBot: 'Tars', webhookUrl: 'https://hooks.example/default', allowedChannelIds: '' },
+    secrets: { [SECRET_BOT_TOKEN]: 'test-token' },
+    storage: h.data().storage as never
+  })
+  await mountWorker(main, { host: delisted })
+  const denied = await getActiveBridgeController()!.engine.handleBotNotify({ conversationKey: guild, text: 'x' })
+  assert.equal(denied.code, 'forbidden')
+  assert.equal((await getActiveBridgeController()!.engine.handleBotNotify({ conversationKey: dm, text: 'y' })).ok, true)
+})

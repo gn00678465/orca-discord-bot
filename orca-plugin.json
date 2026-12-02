@@ -1,0 +1,119 @@
+{
+  "manifestVersion": 2,
+  "id": "discord-bot-bridge",
+  "name": "Discord Bot Bridge",
+  "version": "0.1.0",
+  "description": "Bridge your Discord bot (DMs and @mentions in allowlisted channels) to a local Orca Bot over the Discord Gateway.",
+  "license": "MIT",
+  "engines": {
+    "orca": ">=1.4.248"
+  },
+  "execution": "trusted-worker",
+  "pluginApi": 1,
+  "main": "src/worker.ts",
+  "contributes": {
+    "panels": [
+      {
+        "id": "discord-bot",
+        "title": "Discord Bot",
+        "icon": "bot",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
+    "statusBarItems": [
+      {
+        "id": "discord-bridge-status",
+        "text": "Discord: Offline",
+        "icon": "bot",
+        "tone": "neutral",
+        "tooltip": "Discord Bot Bridge status (click to reconnect)",
+        "command": "discord-bot-bridge.reconnect"
+      }
+    ],
+    "commands": [
+      {
+        "id": "discord-bot-bridge.reconnect",
+        "title": "Discord Bot: Reconnect",
+        "when": "global"
+      },
+      {
+        "id": "discord-bot-bridge.generate-pairing-code",
+        "title": "Discord Bot: Generate Owner Pairing Code",
+        "when": "global"
+      },
+      {
+        "id": "discord-bot-bridge.status",
+        "title": "Discord Bot: Show Bridge Status",
+        "when": "global"
+      }
+    ],
+    "settings": [
+      {
+        "key": "targetBot",
+        "title": "Target Orca Bot",
+        "description": "Name of the default route (shown to the Bot as target_bot), usually the Orca Bot name.",
+        "type": "string",
+        "default": "MyBot",
+        "placeholder": "MyBot"
+      },
+      {
+        "key": "webhookUrl",
+        "title": "Default Webhook URL",
+        "description": "Copy URL of the Bot's default webhook.call automation. Stored unencrypted: anyone with this URL can start a Bot run.",
+        "type": "string",
+        "default": "",
+        "placeholder": "https://..."
+      },
+      {
+        "key": "botRoutes",
+        "title": "Harness Routes",
+        "description": "One per line as name=WebhookURL (or JSON {\"name\":\"URL\"}). `/new <name> <text>` in Discord uses that URL. Stored unencrypted; never logged.",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "codex=https://...\nclaude=https://..."
+      },
+      {
+        "key": "allowedChannelIds",
+        "title": "Allowed Channel IDs",
+        "description": "Comma or newline separated Discord channel ids where the Owner may @mention the bot. Threads inherit their parent channel.",
+        "type": "string",
+        "default": "",
+        "multiline": true,
+        "placeholder": "123456789012345678"
+      },
+      {
+        "key": "callbackPort",
+        "title": "Local Callback Port",
+        "description": "Loopback port on 127.0.0.1 for the Bot's MCP callbacks (0 picks a free port).",
+        "type": "integer",
+        "default": 0,
+        "minimum": 0,
+        "maximum": 65535
+      },
+      {
+        "key": "requestTimeoutSec",
+        "title": "Request Timeout (seconds)",
+        "description": "Seconds before an unanswered request is marked as timed out in Discord. Later results still arrive as new messages.",
+        "type": "integer",
+        "default": 600,
+        "minimum": 5,
+        "maximum": 3600
+      },
+      {
+        "key": "autoConnect",
+        "title": "Auto Connect on Startup",
+        "description": "Connect to the Discord Gateway when the worker starts and a token is saved.",
+        "type": "boolean",
+        "default": true
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "storage:own" },
+    { "kind": "secrets:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" }
+  ]
+}
