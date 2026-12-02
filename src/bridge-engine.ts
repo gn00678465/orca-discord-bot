@@ -78,7 +78,7 @@ export class BridgeEngine {
   /** Restores persisted state and re-arms (or fires) the timeouts of in-flight requests. */
   async initialize(): Promise<void> {
     await this.o.store.load()
-    for (const req of this.o.store.listRequests()) {
+    for (const req of this.o.store.listRequests(Infinity)) {
       if (req.status === 'dispatched' || req.status === 'received') {
         if (req.deadlineAt <= this.now) await this.handleTimeout(req.requestId)
         else this.scheduleTimeout(req.requestId, req.deadlineAt - this.now)
@@ -89,7 +89,7 @@ export class BridgeEngine {
   /** Posts timeout notices that could not reach Discord earlier; called once REST is usable again. */
   async deliverPendingTimeouts(): Promise<void> {
     await this.o.store.load()
-    for (const req of this.o.store.listRequests()) {
+    for (const req of this.o.store.listRequests(Infinity)) {
       if (req.status === 'timeout') await this.transitionTerminal(req.requestId, 'timeout', {}, false)
     }
   }

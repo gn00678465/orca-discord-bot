@@ -636,11 +636,11 @@ test('a dispatched message edited within 15 minutes is not resent after 200 newe
   assert.equal(t.dispatched.length, 206)
 })
 
-test('request records past the edit window are evicted down to 200; younger ones are kept', async () => {
+test('posted request records past the edit window are evicted down to 200; younger ones are kept', async () => {
   const mem = new Map<string, unknown>()
   const store = new BridgeStore({ get: async (k) => (mem.get(k) ?? null) as never, set: async (k, v) => void mem.set(k, v), delete: async (k) => void mem.delete(k) })
   const save = (i: number, createdAt: number) =>
-    store.saveRequest({ requestId: `r${i}`, messageId: `m${i}`, status: 'dispatched', createdAt } as BridgeRequestRecord)
+    store.saveRequest({ requestId: `r${i}`, messageId: `m${i}`, status: 'posted', createdAt } as BridgeRequestRecord)
   const t0 = 1_800_000_000_000
   for (let i = 0; i < 250; i++) await save(i, t0 + i)
   assert.equal(store.listRequests(1000).length, 250, 'all inside the window')
@@ -648,6 +648,36 @@ test('request records past the edit window are evicted down to 200; younger ones
   assert.equal(store.listRequests(1000).length, 200)
   assert.equal(store.hasRequestForMessage('m249'), true)
   assert.equal(store.hasRequestForMessage('m0'), false)
+})
+
+test('an unfinished request past the edit window is never evicted and its callback still posts', async () => {
+  let now = 1_800_000_000_000
+  const t = setup({ now: () => now })
+  await mountWorker(main, { host: host() })
+  const controller = getActiveBridgeController()!
+  const orca = (controller as unknown as { orca: { settings: { set(k: string, v: unknown): Promise<void> } } }).orca
+  await orca.settings.set('requestTimeoutSec', 3600)
+  await controller.engine.handleIncomingMessage(makeMessage({ content: 'long job' }))
+  const requestId = t.dispatched[0].payload.request_id
+  assert.equal(controller.store.getRequest(requestId)?.deadlineAt, now + 3_600_000)
+
+  now += EDIT_WINDOW_MS + 60_000
+  for (let i = 0; i < 205; i++) await controller.engine.handleIncomingMessage(makeMessage({ content: `n${i}` }))
+  assert.equal(controller.store.getRequest(requestId)?.status, 'dispatched')
+
+  const result = await controller.engine.handleBotComplete({ requestId, answer: 'long job done' })
+  assert.equal(result.ok, true)
+  assert.ok([...t.rest.sent, ...t.rest.edits].some((m) => /long job done/.test(m.content)))
+})
+
+test('restart re-arms the timeout of an in-flight request older than the newest 200 records', async () => {
+  setup()
+  const t0 = Date.now()
+  const records = [{ requestId: 'r_oldest', messageId: 'm_oldest', status: 'dispatched', createdAt: t0 - 1000, deadlineAt: t0 + 3_600_000 }]
+  for (let i = 0; i < 250; i++) records.push({ requestId: `r${i}`, messageId: `m${i}`, status: 'posted', createdAt: t0 + i, deadlineAt: t0 })
+  await mountWorker(main, { host: host({ [STORAGE_KEYS.requests]: records }) })
+  const timers = (getActiveBridgeController()!.engine as unknown as { timers: Map<string, unknown> }).timers
+  assert.equal(timers.has('r_oldest'), true)
 })
 
 for (const mentionFree of [false, true]) {

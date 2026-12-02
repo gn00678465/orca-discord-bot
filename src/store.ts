@@ -211,12 +211,11 @@ export class BridgeStore {
       await this.load()
       this.requestsMap.set(record.requestId, structuredClone(record))
       if (this.requestsMap.size > MAX_REQUEST_RECORDS) {
-        // Evict settled records (posted requests, notify pushes) first so a burst of proactive
-        // notifications never pushes an in-flight request out before its Bot callback arrives.
-        // Records still inside the edit window are what stops an edit from resending, so they are never evicted.
+        // Only notify pushes and posted requests are evictable: an unfinished request still awaits its Bot
+        // callback or timeout notice, and a request inside the edit window is what stops an edit from resending.
         const editableAfter = record.createdAt - EDIT_WINDOW_MS
         const ordered = Array.from(this.requestsMap.values())
-          .filter((r) => r.kind === 'notify' || r.createdAt <= editableAfter)
+          .filter((r) => r.kind === 'notify' || (r.status === 'posted' && r.createdAt <= editableAfter))
           .sort((a, b) => {
             const aSettled = a.status === 'posted' ? 0 : 1
             const bSettled = b.status === 'posted' ? 0 : 1
