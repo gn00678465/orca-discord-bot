@@ -117,6 +117,34 @@ orca bot tools add "node 'C:/Users/alice/.orca-discord-bot-bridge/mcp-bridge.mjs
 
 用 `orca bot tools --bot <BotName>` 確認 `discord-bridge` 已列出。之前用 plugin 安裝資料夾路徑加過的，先執行 `orca bot tools rm discord-bridge --bot <BotName>`，再用上面的指令加一次。
 
+### 工具顯示 won't start／failed 時
+
+`orca bot tools --bot <BotName>` 顯示 `discord-bridge ... won't start`（`--json` 是 `problems.discord-bridge.kind = failed`，沒有細節）時，常見原因是 Orca 找不到 `node`。node 用 nvm-windows、fnm、volta、mise 這類版本管理工具安裝時，只有在啟用它的 shell 裡才在 PATH；Orca 從桌面或開始選單啟動，拿不到這個 PATH。macOS 用 nvm、fnm、mise 也一樣。
+
+先檢查：
+
+- 在 shell 手動執行登記的同一條指令。正常時它會停住等輸入，按 Ctrl+C 結束。
+- 確認腳本存在，例如 PowerShell 的 `Test-Path 'C:/Users/alice/.orca-discord-bot-bridge/mcp-bridge.mjs'`。實際路徑以面板 **MCP script** 列為準。
+
+兩項都正常，就改用 node 的完整路徑登記。Windows 用 `(Get-Command node).Source` 查，macOS／Linux 用 `command -v node`。印出的是 shims 資料夾裡的路徑時，改用 `mise which node` 或 `volta which node` 取得實際的 node。
+
+```powershell
+(Get-Command node).Source
+# 例如印出 C:\Users\alice\AppData\Local\mise\installs\node\26.14.0\node.exe
+orca bot tools rm discord-bridge --bot <BotName>
+orca bot tools add "'C:/Users/alice/AppData/Local/mise/installs/node/26.14.0/node.exe' 'C:/Users/alice/.orca-discord-bot-bridge/mcp-bridge.mjs'" --name discord-bridge --bot <BotName> --json
+```
+
+```sh
+NODE="$(command -v node)"
+orca bot tools rm discord-bridge --bot <BotName>
+orca bot tools add "'$NODE' '$HOME/.orca-discord-bot-bridge/mcp-bridge.mjs'" --name discord-bridge --bot <BotName> --json
+```
+
+路徑含 node 版本號時，升級 node 後要重新登記。另一個做法是把 node 加進系統 PATH，再重開 Orca，就能沿用上面的 `node '...'` 寫法。
+
+登記後，bot 要開新對話才會重新啟動工具。在那之前狀態顯示 `native connection not confirmed` 是正常的。
+
 為什麼不用 plugin manifest 的 `mcpServers` 自動提供：Orca（查證版本 1.4.282）的這個功能要在啟動 Orca 時設環境變數 `ORCA_MCP_SERVERS=1` 才會開，每個 bot 還要另外打開「Your MCP servers」；而且 manifest 的 `command` 與 `args` 原樣交出，沒有代表 plugin 資料夾的變數，指不到 `scripts/mcp-bridge.mjs`。
 
 | 工具 | 參數 | 作用 |
