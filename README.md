@@ -81,6 +81,13 @@ orca automations create \
 
 - **Default Webhook URL**（`webhookUrl`）：貼預設路由的網址。
 - **Target Orca Bot**（`targetBot`）：預設路由的名字，bot 從 payload 的 `target_bot` 看到它。
+
+  這個設定只是名字。實際執行的 bot 由 webhook 網址決定，也就是建立那條 automation 時 `--bot` 指定的 bot。只改這個名字，請求仍會送到原本的 bot。要換成另一個 bot，照下面四步做：
+
+  1. 對新 bot 重建第 2 節的 automation，每個 harness 一條：`orca automations create --bot <新BotName> ...`。
+  2. 在每條新 automation 的卡片按 **Copy URL**，貼到 **Default Webhook URL** 與 **Harness Routes**。
+  3. 為新 bot 掛 MCP 工具（第 3 節）：`orca bot tools add ... --bot <新BotName>`。
+  4. 用 `orca automations list` 找出舊 bot 的 automation，用 `orca automations remove <id>` 刪除。拿到舊網址的人仍能叫醒舊 bot。
 - **Harness Routes**（`botRoutes`）：每行一條 `名稱=URL`，也可以寫成 JSON 物件：
 
   ```text

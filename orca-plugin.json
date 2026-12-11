@@ -52,7 +52,7 @@
       {
         "key": "targetBot",
         "title": "Target Orca Bot",
-        "description": "Name of the default route (shown to the Bot as target_bot), usually the Orca Bot name.",
+        "description": "Name of the default route (shown to the Bot as target_bot). Only a label: the Orca Bot that runs is the one that owns the webhook automation in Default Webhook URL. To switch bots, create the webhook automation again on the new bot and paste its URL into Default Webhook URL and Harness Routes.",
         "type": "string",
         "default": "MyBot",
         "placeholder": "MyBot"
